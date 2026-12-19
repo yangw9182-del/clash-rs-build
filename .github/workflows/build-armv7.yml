@@ -1,0 +1,234 @@
+name: Build ARMv7 for Router
+
+# Cloud-only builds: the router kernel and its type-check live here, never on
+# the local Windows box.  Mirrors the trigger style of ci.yml but also runs on
+# feature branches so a memory/perf fix can be validated before merge.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "master"
+      - "stable/**"
+      - "fix/**"
+      - "mem/**"
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_BOOTSTRAP: "1"
+  # Keep the router artifact small and self-contained: musl, no dynamic loader.
+  TARGET: armv7-unknown-linux-musleabihf
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Fast feedback: does the crate still type-check with the router's feature
+  # set?  Runs natively, so it finishes in minutes and fails before the slower
+  # cross build starts.
+  # ---------------------------------------------------------------------------
+  check:
+    name: Type-check (router feature set)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: check-${{ runner.os }}-
+
+      - name: cargo check (clash-lib, router feature set)
+        # Mirrors the features `standard` pulls in from clash-lib, minus the
+        # platform-only ones (tun/tproxy need Linux headers, but they compile
+        # fine on the ubuntu runner).
+        run: |
+          cargo check --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring,dashboard
+
+      - name: cargo check (clash-rs binary, router feature set)
+        run: |
+          cargo check --locked -p clash-rs --bins \
+            --no-default-features \
+            --features standard,ring,dashboard
+
+      - name: cargo test compile (clash-lib unit tests)
+        # Compiling the tests is what catches "method is never used" and
+        # dead-code/feature-gating mistakes in #[cfg(test)] blocks.  Running
+        # the whole suite needs fixtures the router feature set omits, so only
+        # the url-test module is actually executed below.
+        run: |
+          cargo test --locked -p clash-lib --lib --no-run \
+            --no-default-features \
+            --features ring
+
+      - name: Run url-test unit tests
+        # These assert the node-switching rules (adaptive tolerance rounds,
+        # tolerance floor, traffic skip, circuit breaker), including the
+        # environment-driven off switches added for the router.  Scoped by name
+        # filter so unimplemented fixtures elsewhere cannot mask a regression.
+        run: |
+          cargo test --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring \
+            -- urltest::tests --nocapture
+
+      - name: Run dial-timeout unit tests
+        # `CLASH_RS_DIAL_TIMEOUT_MS` is what lets the router cap the 10s TCP
+        # dial stall seen when upstream drops a batch of SYNs.  The parsing
+        # rules (0 / empty / unparsable / <100ms → default) are pinned here.
+        run: |
+          cargo test --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring \
+            -- socket_helpers::tests::test_dial_timeout --nocapture
+
+      - name: Run fake-IP unit tests
+        # The fake-IP pool and its persisted table are what makes a stale
+        # client answer (in-pool address, mapping gone) possible at all, and
+        # `profile::tests` pins the eviction order down.  Both are pure
+        # in-memory, so they run under the same feature set as above.
+        run: |
+          cargo test --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring \
+            -- fakeip::tests --nocapture
+
+      - name: Run cache/eviction unit tests
+        run: |
+          cargo test --locked -p clash-lib --lib \
+            --no-default-features \
+            --features ring \
+            -- profile::tests --nocapture
+
+  build-armv7:
+    name: Build ${{ 'armv7-unknown-linux-musleabihf' }}
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ env.TARGET }}
+
+      - name: Install cross
+        run: cargo install cross --locked --version "^0.2"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cross-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cross-${{ runner.os }}-
+
+      - name: Drop the nodejs pre-build from Cross.toml
+        # The dashboard is disabled below, so the nodejs install is pure
+        # overhead (and the nodesource script is the flakiest step in the
+        # legacy workflow).  cross reads this file before starting the build.
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("Cross.toml")
+          text = p.read_text()
+          text = re.sub(r"pre-build = \[[^\]]*\]\n?", "", text, flags=re.S)
+          p.write_text(text)
+          print(p.read_text())
+          PY
+
+      - name: Get short SHA
+        id: sha
+        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the dashboard on the runner
+        # The cross image has no Node.js, and installing it inside the
+        # container on every build was both slow and the flakiest step of the
+        # old workflow.  The runner image ships Node, so build here and let
+        # clash-lib/build.rs skip npm inside the container.
+        run: |
+          cd clash-dashboard
+          npm ci --prefer-offline
+          npm run build
+          test -f dist/index.html
+          echo "dashboard dist: $(du -sh dist | cut -f1)"
+
+      - name: Build (armv7 musl, static, jemalloc)
+        # `standard` is clash-bin's own feature: it enables the protocol set
+        # the router actually serves.  `jemallocator` matters here — the system
+        # allocator fragments badly under the fake-ip churn this fixes.
+        #
+        # `-lgcc`: jemalloc is compiled with clang (see .cross/Dockerfile),
+        # which lowers `__builtin_ffsll` to a call to libgcc's `__ffsdi2`.
+        # Rust's musl targets link with `-nodefaultlibs`, so libgcc is not
+        # pulled in automatically and the link dies with
+        # "undefined reference to `__ffsdi2'".  Naming it explicitly lets the
+        # gcc driver that rustc invokes find it in its own libgcc directory.
+        env:
+          CLASH_DASHBOARD_PREBUILT: "1"
+          # The router is a Qualcomm IPQ5018 (Cortex-A7 class, VFPv4) running
+          # 32-bit ARMv7 userland.  Target cortex-a7 for scheduling/VFPv4
+          # instead of baseline ARMv7.  Do NOT add `+neon` globally: several
+          # crates gate code on `cfg(target_feature = "neon")` assuming
+          # aarch64 intrinsics (simd-adler32, xxhash-rust) and fail to build
+          # on armv7.  ring's own NEON asm (ChaCha20/Poly1305/GHASH) is
+          # compiled with `.fpu neon` and dispatched at runtime via
+          # getauxval(HWCAP_NEON), so it is unaffected by RUSTFLAGS.
+          # The release profile is opt-level=3 (see workspace Cargo.toml).
+          RUSTFLAGS: "-C link-arg=-lgcc -C target-cpu=cortex-a7"
+        run: |
+          cross build --locked --release \
+            --target "$TARGET" \
+            -p clash-rs \
+            --no-default-features \
+            --features standard,ring,dashboard,jemallocator
+
+      - name: Inspect artifact
+        run: |
+          BIN="target/$TARGET/release/clash-rs"
+          ls -lh "$BIN"
+          file "$BIN"
+          # Fail loudly if the binary is dynamic — the router has musl only.
+          if file "$BIN" | grep -qi "dynamically linked"; then
+            echo "::error::artifact is dynamically linked; router needs a static musl build"
+            exit 1
+          fi
+
+      - name: Rename binary
+        run: |
+          mv "target/$TARGET/release/clash-rs" \
+             "clash-rs-$TARGET-${{ steps.sha.outputs.short }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clash-rs-${{ env.TARGET }}-${{ steps.sha.outputs.short }}
+          path: clash-rs-${{ env.TARGET }}-${{ steps.sha.outputs.short }}
+          if-no-files-found: error
+          retention-days: 30

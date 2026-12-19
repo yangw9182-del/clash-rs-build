@@ -1,0 +1,39 @@
+{
+  "timestamp": 1795699765.7579057,
+  "config": "bench/tun-benchmark.yaml",
+  "duration": 10,
+  "environment": {
+    "os": {
+      "system": "Linux",
+      "release": "7.0.0-1020-azure",
+      "version": "#21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026",
+      "machine": "x86_64",
+      "processor": ""
+    },
+    "cpu": "AMD EPYC 7763 64-Core Processor",
+    "cpu_cores": 4,
+    "memory_gb": 15.61,
+    "interfaces": [],
+    "kernel": "7.0.0-1020-azure"
+  },
+  "baseline": {
+    "throughput_bps": 37031612908.12835,
+    "throughput_gbps": 37.03161290812835,
+    "bytes_transferred": 46295941120,
+    "retransmits": 0,
+    "duration_seconds": 10.001388
+  },
+  "tun": {
+    "throughput_bps": 2775297674.55857,
+    "throughput_gbps": 2.77529767455857,
+    "bytes_transferred": 3470000128,
+    "retransmits": 157,
+    "duration_seconds": 10.002531
+  },
+  "comparison": {
+    "baseline_gbps": 37.03161290812835,
+    "tun_gbps": 2.77529767455857,
+    "regression_percent": 92.50559871252759,
+    "overhead_percent": 92.50559871252759
+  }
+}

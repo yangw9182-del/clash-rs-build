@@ -1,0 +1,50 @@
+name: Coverage
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["master"]
+  pull_request:
+    branches: ["master"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    name: Coverage (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: >-
+          ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+              && fromJSON('["ubuntu-latest"]') || fromJSON('["macos-15-intel", "windows-latest", "ubuntu-latest"]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: ./.github/actions/setup-sccache
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Cargo test and coverage
+        uses: clechasseur/rs-cargo@v4
+        with:
+          tool: cross
+          command: "llvm-cov"
+          args: --workspace --exclude clash-ffi -F "plus" --codecov --output-path codecov.json
+        env:
+          CROSS_CONTAINER_OPTS: "--network host"
+          CLASH_DOCKER_TEST: ${{ startsWith(matrix.os, 'ubuntu') && 'true' || 'false' }}
+          TS_AUTH_KEY: ${{ secrets.TS_AUTH_KEY }}
+          RUST_LOG: ts_control=debug,ts_runtime=debug,tailscale=debug
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: codecov.json
+          fail_ci_if_error: true
