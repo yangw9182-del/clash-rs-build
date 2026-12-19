@@ -185,12 +185,12 @@ rand = "0.10"
 tracing = "0.1"
 
 shadowsocks = { version = "1.25", optional = true, features = ["aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
-maxminddb = "0.33"
-public-suffix = "0.1"
-murmur3 = "0.5"
+maxminddb = "0.34"
+public-suffix = "0.2"
+murmur3 = "0.6"
 
-arti-client = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
-tor-rtcompat = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls"] }
+arti-client = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
+tor-rtcompat = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls"] }
 
 
 # Keep all Wind crates on the same exact revision.
@@ -207,8 +207,8 @@ wind-quinn = { package = "quinn", git = "https://github.com/Tipuch/quinn.git", b
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio"] }
 
 # hysteria2
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 quinn-proto = { version = "0.11", default-features = false }
 blake2 = "0.11.0"
 digest = "0.11.3"
@@ -243,7 +243,7 @@ aho-corasick = "1.1"
 mockall = "0.15.0"
 tokio-test = "0.4.5"
 axum-macros = "0.5.1"
-bollard = "0.21"
+bollard = "0.22"
 tar = "0.4"
 serial_test = "4.0"
 env_logger = "0.11"
@@ -286,7 +286,7 @@ tracing-oslog = "0.3"
 tun-rs = { version = "2.8.19", features = ["wintun-embed"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Networking_WinSock",
     "Win32_Foundation",
     "Win32_NetworkManagement_Rras",
