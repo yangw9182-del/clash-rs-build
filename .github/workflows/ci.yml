@@ -46,7 +46,7 @@ jobs:
     name: Release (Watfaq)
     if: *publishes-release
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@65d7d9b8798c225006c85998f340b08f99bae37f # main
     secrets:
       token: ${{ secrets.ADMIN_PAT }}
     with:
@@ -58,7 +58,7 @@ jobs:
     name: Release (local)
     if: *publishes-release
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@65d7d9b8798c225006c85998f340b08f99bae37f # main
     secrets:
       token: ${{ secrets.ADMIN_PAT }}
     with:
