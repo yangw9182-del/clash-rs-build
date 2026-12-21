@@ -1052,17 +1052,27 @@ impl ProxyManager {
                     sender
                 }
                 Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
-                    let mut tls_config = rustls::ClientConfig::builder()
-                        .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-                        .with_no_client_auth();
+                    // Build the health-check TLS connector once per process
+                    // instead of per probe: ClientConfig construction + root
+                    // store cloning on every url-test was a measurable burst
+                    // on the ARMv7 router, and a shared connector enables TLS
+                    // session resumption across probes.
+                    static HC_TLS_CONNECTOR: std::sync::OnceLock<
+                        tokio_rustls::TlsConnector,
+                    > = std::sync::OnceLock::new();
+                    let connector = HC_TLS_CONNECTOR.get_or_init(|| {
+                        let mut tls_config = rustls::ClientConfig::builder()
+                            .with_root_certificates(GLOBAL_ROOT_STORE.clone())
+                            .with_no_client_auth();
 
-                    if std::env::var("SSLKEYLOGFILE").is_ok() {
-                        debug!("Enabling TLS key logging");
-                        tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
-                    }
+                        if std::env::var("SSLKEYLOGFILE").is_ok() {
+                            debug!("Enabling TLS key logging");
+                            tls_config.key_log =
+                                Arc::new(rustls::KeyLogFile::new());
+                        }
 
-                    let connector =
-                        tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+                        tokio_rustls::TlsConnector::from(Arc::new(tls_config))
+                    });
 
                     let (stream, delay) = tokio::time::timeout(
                         timeout,

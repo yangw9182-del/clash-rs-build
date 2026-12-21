@@ -205,14 +205,9 @@ impl CopyBuffer {
                     self.bytes_since_yield =
                         self.bytes_since_yield.saturating_add(i as u64);
                     self.need_flush = true;
-                    // Reset idle timeout on successful write
-                    if let (Some(timeout), Some(duration)) =
-                        (idle_timeout.as_mut(), idle_timeout_duration)
-                    {
-                        timeout
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + duration);
-                    }
+                    // Idle timeout only needs resetting on read progress:
+                    // writes only happen for bytes already read, and resetting
+                    // the timer wheel on every chunk was pure per-chunk cost.
                 }
 
                 if self.bytes_since_yield >= YIELD_EVERY_BYTES {
