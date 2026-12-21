@@ -46,8 +46,11 @@ impl TryFrom<TLSOptions> for Client {
 }
 
 pub struct Client {
-    pub sni: String,
     pub expected_alpn: Option<String>,
+    /// Parsed once at construction so each dial reuses it instead of
+    /// re-validating and re-parsing the SNI string. Cloning an owned DNS
+    /// name still copies the string, which is cheap next to TLS setup.
+    server_name: rustls::pki_types::ServerName<'static>,
     /// Cached connector built once at construction time.
     /// Sharing this across connections enables TLS session resumption
     /// (both TLS 1.2 session IDs/tickets and TLS 1.3 PSK resumption),
@@ -71,6 +74,9 @@ impl Client {
         tls_cert: Option<&str>,
         tls_key: Option<&str>,
     ) -> io::Result<Self> {
+        let server_name =
+            rustls::pki_types::ServerName::try_from(sni)
+                .map_err(map_io_error)?;
         let verifier = Arc::new(DefaultTlsVerifier::new(None, skip_cert_verify));
         let mut tls_config = build_tls_client_config(verifier, tls_cert, tls_key)?;
 
@@ -87,8 +93,8 @@ impl Client {
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
 
         Ok(Self {
-            sni,
             expected_alpn,
+            server_name,
             connector,
         })
     }
@@ -123,9 +129,7 @@ impl Client {
         &self,
         stream: AnyStream,
     ) -> io::Result<tokio_rustls::client::TlsStream<AnyStream>> {
-        let dns_name =
-            rustls::pki_types::ServerName::try_from(self.sni.as_str().to_owned())
-                .map_err(map_io_error)?;
+        let dns_name = self.server_name.clone();
 
         self.connector
             .connect(dns_name, stream)

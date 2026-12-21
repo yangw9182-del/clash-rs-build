@@ -74,6 +74,15 @@ fn decode_header(header: &[u8; 7]) -> (u8, u32, u16) {
 /// newline), matching how anytls-go serialises a single-entry scheme.
 const CLIENT_PADDING_SCHEME_MD5: &str = "47edb1f4ed8a99480bf416d178311f10";
 
+/// Prefix of the SETTINGS frame payload (`v=2`) up to the `padding-md5=`
+/// value. The MD5 follows as [`CLIENT_PADDING_SCHEME_MD5`]. Keeping both
+/// as `&'static str` avoids a per-connection `format!` allocation.
+const CLIENT_SETTINGS_PREFIX: &str = concat!(
+    "v=2\nclient=clash-rs/",
+    env!("CLASH_VERSION_OVERRIDE"),
+    "\npadding-md5=",
+);
+
 /// Default duplex buffer size (16KB). Can be overridden via
 /// `experimental.anytls-duplex-buffer-size` in config.
 pub(crate) const DEFAULT_DUPLEX_BUFFER_SIZE: usize = 16 * 1024;
@@ -468,6 +477,8 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
+    /// SHA-256 of `opts.password`, precomputed once at construction.
+    password_sha256: [u8; 32],
 
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
@@ -486,8 +497,11 @@ impl Handler {
     const UDP_OVER_TCP_V2_MAGIC_ADDR: &str = "sp.v2.udp-over-tcp.arpa";
 
     pub fn new(opts: HandlerOptions) -> Self {
+        let password_sha256: [u8; 32] =
+            Sha256::digest(opts.password.as_bytes()).into();
         Self {
             opts,
+            password_sha256,
             connector: Default::default(),
         }
     }
@@ -521,26 +535,40 @@ impl Handler {
         // TLS application-data record.  sing-box reads the first record as a
         // complete auth packet; splitting the write across multiple records
         // causes it to get EOF while reading the padding-length field.
-        let password = Sha256::digest(self.opts.password.as_bytes());
-        let settings = format!(
-            "v=2\nclient=clash-rs/{}\npadding-md5={}",
-            env!("CLASH_VERSION_OVERRIDE"),
-            CLIENT_PADDING_SCHEME_MD5
-        );
-        let mut addr_buf = BytesMut::new();
-        sess.destination.write_buf(&mut addr_buf);
+        //
+        // The password hash and SETTINGS payload are fixed for the lifetime
+        // of the handler, so nothing is hashed or `format!`ed here. The
+        // SOCKS5 address is at most 1+1+255+2 bytes; encode it on the stack
+        // first so the handshake buffer can be allocated at its exact size.
+        const ADDR_BUF_LEN: usize = 260;
+        let mut addr_buf = [0u8; ADDR_BUF_LEN];
+        let mut addr_slice = &mut addr_buf[..];
+        sess.destination.write_buf(&mut addr_slice);
+        let addr_len = ADDR_BUF_LEN - addr_slice.len();
+        let addr = &addr_buf[..addr_len];
 
-        let mut handshake = BytesMut::new();
-        handshake.put_slice(password.as_slice()); // sha256(password) – 32 B
+        let settings_len =
+            CLIENT_SETTINGS_PREFIX.len() + CLIENT_PADDING_SCHEME_MD5.len();
+        let mut handshake = BytesMut::with_capacity(
+            32 + 2 + (7 + settings_len) + 7 + (7 + addr_len),
+        );
+        // sha256(password) – 32 B
+        handshake.put_slice(&self.password_sha256);
         handshake.put_u16(0); // padding0 length = 0 (no padding)
-        handshake.extend_from_slice(&Self::encode_frame(
+        handshake.put_slice(&encode_header(
             CMD_SETTINGS,
             0,
-            settings.as_bytes(),
-        )?);
-        handshake.extend_from_slice(&Self::encode_frame(CMD_SYN, STREAM_ID, &[])?);
-        handshake
-            .extend_from_slice(&Self::encode_frame(CMD_PSH, STREAM_ID, &addr_buf)?);
+            settings_len as u16,
+        ));
+        handshake.put_slice(CLIENT_SETTINGS_PREFIX.as_bytes());
+        handshake.put_slice(CLIENT_PADDING_SCHEME_MD5.as_bytes());
+        handshake.put_slice(&encode_header(CMD_SYN, STREAM_ID, 0));
+        handshake.put_slice(&encode_header(
+            CMD_PSH,
+            STREAM_ID,
+            addr_len as u16,
+        ));
+        handshake.put_slice(addr);
 
         stream.write_all(&handshake).await?;
         stream.flush().await?;
@@ -552,24 +580,6 @@ impl Handler {
             remote_write,
         ));
         Ok(app_stream)
-    }
-
-    /// Encodes a frame into a `BytesMut` without any I/O.
-    fn encode_frame(
-        command: u8,
-        stream_id: u32,
-        data: &[u8],
-    ) -> io::Result<BytesMut> {
-        if data.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "anytls frame payload exceeds 65535 bytes",
-            ));
-        }
-        let mut buf = BytesMut::with_capacity(7 + data.len());
-        buf.put_slice(&encode_header(command, stream_id, data.len() as u16));
-        buf.put_slice(data);
-        Ok(buf)
     }
 
     #[cfg(test)]

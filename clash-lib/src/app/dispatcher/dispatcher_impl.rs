@@ -122,7 +122,7 @@ impl Dispatcher {
                 }
             };
 
-        sess.destination = dest.clone();
+        sess.destination = dest;
 
         let mode = *self.mode.read().await;
         let Some((outbound_name, handler, rule)) = select_outbound(
