@@ -359,7 +359,9 @@ impl ProxyProvider for ProxySetProvider {
     }
 
     async fn touch(&self) {
-        self.hc.touch().await;
+        if self.hc.is_lazy() {
+            self.hc.touch().await;
+        }
     }
 
     async fn healthcheck(&self) {

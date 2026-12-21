@@ -116,17 +116,13 @@ impl Router {
                 sess_resolved = true;
             }
 
-            // Lookup geo information with guard clause
-            if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
-                Self::populate_geo_for_ip(
-                    ip,
-                    &self.country_mmdb,
-                    &self.asn_mmdb,
-                    sess,
-                );
-            }
-
             if r.matcher.apply(sess) {
+                // Attach geo metadata only for the rule that routes this
+                // connection.  No matcher reads `sess.country`/`sess.asn`
+                // (GeoIP/GeoSite/IP-CIDR use the resolved IP directly), so
+                // doing this inside the loop only re-ran the MMDB lookups
+                // once per rule that preceded the match.
+                self.populate_geo(sess);
                 info!(
                     "matched {} to target {}[{}]",
                     &sess,
@@ -137,7 +133,20 @@ impl Router {
             }
         }
 
+        self.populate_geo(sess);
         (MATCH, None)
+    }
+
+    /// Attach country/ASN metadata to `sess` for the /flows API.
+    fn populate_geo(&self, sess: &mut Session) {
+        if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
+            Self::populate_geo_for_ip(
+                ip,
+                &self.country_mmdb,
+                &self.asn_mmdb,
+                sess,
+            );
+        }
     }
 
     /// Look up country code and ASN for an IP address.

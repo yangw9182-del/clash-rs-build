@@ -65,6 +65,13 @@ impl HealthCheck {
         &self.url
     }
 
+    /// A non-lazy healthcheck re-tests on every tick regardless of
+    /// [`HealthCheck::touch`], so callers on the connection hot path can skip
+    /// the write lock that `touch` would take.
+    pub fn is_lazy(&self) -> bool {
+        self.lazy
+    }
+
     pub async fn kick_off(&self) {
         let interval = self.interval;
         let lazy = self.lazy;

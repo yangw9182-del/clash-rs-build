@@ -532,14 +532,15 @@ impl Handler {
     }
 
     pub(crate) fn record_success(&self, name: &str) {
-        let was_tripped = self
-            .circuit_breaker
-            .lock()
-            .map(|cb| cb.is_tripped(name, Instant::now()))
-            .unwrap_or(false);
-        if let Ok(mut cb) = self.circuit_breaker.lock() {
+        // One lock acquisition: a success recorded for a healthy node is the
+        // common case on this per-connection path.
+        let was_tripped = if let Ok(mut cb) = self.circuit_breaker.lock() {
+            let tripped = cb.is_tripped(name, Instant::now());
             cb.record_success(name);
-        }
+            tripped
+        } else {
+            false
+        };
         // Clearing a trip re-admits a node that the cache may have skipped.
         if was_tripped {
             self.invalidate_fast_path();

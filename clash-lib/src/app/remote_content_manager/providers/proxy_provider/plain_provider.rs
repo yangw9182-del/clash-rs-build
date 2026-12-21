@@ -93,7 +93,12 @@ impl ProxyProvider for PlainProvider {
     }
 
     async fn touch(&self) {
-        self.hc.touch().await;
+        // For a non-lazy healthcheck `touch` cannot postpone the next check
+        // (the ticker tests unconditionally), so taking the write lock here
+        // only added contention on the per-connection path.
+        if self.hc.is_lazy() {
+            self.hc.touch().await;
+        }
     }
 
     async fn healthcheck(&self) {

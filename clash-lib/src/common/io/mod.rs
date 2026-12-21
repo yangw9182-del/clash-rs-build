@@ -169,14 +169,11 @@ impl CopyBuffer {
                 } else {
                     self.pos = 0;
                     self.cap = n;
-                    // Reset idle timeout on successful read
-                    if let (Some(timeout), Some(duration)) =
-                        (idle_timeout.as_mut(), idle_timeout_duration)
-                    {
-                        timeout
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + duration);
-                    }
+                    // The idle timer is reset once below, when the buffer has
+                    // been handed to the writer.  Resetting here as well meant
+                    // two timer-wheel re-insertions per 16 KiB for every
+                    // transfer, which is pure overhead on a single-threaded
+                    // timer wheel shared with DNS and healthchecks.
                 }
             }
 
