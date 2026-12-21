@@ -16,7 +16,6 @@ use crate::{
     },
     session::{Network, Session, SocksAddr, Type},
 };
-use bytes::BufMut;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsAcceptor;
@@ -305,22 +304,25 @@ async fn handle_udp_session(
 
     // Task A: relay_read (writes from InboundDatagramAnytls) → CMD_PSH → TLS
     tokio::spawn(async move {
-        let mut buf = vec![0u8; relay_buffer_size()];
+        // Reserve 7 bytes at the front for the frame header so each PSH frame
+        // (header + payload) is staged in one buffer and written with a single
+        // write_all: one TLS record, one syscall, no per-frame allocation.
+        let mut buf = vec![0u8; 7 + relay_buffer_size()];
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_a.cancelled() => break,
-                result = relay_read.read(&mut buf) => {
+                result = relay_read.read(&mut buf[7..]) => {
                     let n = match result {
-                        Ok(0) | Err(_) => { cancel_a.cancel(); break; }
+                        Ok(0) | Err(_) => { cancel_a.cancel(); break; },
                         Ok(n) => n,
                     };
-                    let mut psh_header = bytes::BytesMut::with_capacity(7);
-                    psh_header.put_u8(CMD_PSH);
-                    psh_header.put_u32(stream_id);
-                    psh_header.put_u16(n as u16);
-                    if remote_write.write_all(&psh_header).await.is_err()
-                        || remote_write.write_all(&buf[..n]).await.is_err()
+                    buf[..7].copy_from_slice(&super::super::encode_header(
+                        CMD_PSH,
+                        stream_id,
+                        n as u16,
+                    ));
+                    if remote_write.write_all(&buf[..7 + n]).await.is_err()
                         || remote_write.flush().await.is_err()
                     {
                         cancel_a.cancel();
@@ -436,12 +438,14 @@ async fn handle_tcp_relay(
 
     // Task A: relay_read (from dispatcher) → CMD_PSH frames → remote_write
     tokio::spawn(async move {
-        let mut buf = vec![0u8; relay_buffer_size()];
+        // 7 leading bytes hold the frame header; payload is read directly
+        // behind it so header + data go out in ONE write_all (one TLS record).
+        let mut buf = vec![0u8; 7 + relay_buffer_size()];
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_a.cancelled() => break,
-                result = relay_read.read(&mut buf) => {
+                result = relay_read.read(&mut buf[7..]) => {
                     let n = match result {
                         Ok(n) => n,
                         Err(err) => {
@@ -451,7 +455,7 @@ async fn handle_tcp_relay(
                         }
                     };
                     if n == 0 {
-                        // Dispatcher closed its end — send FIN to client.
+                        // Dispatcher closed its end: send FIN to client.
                         if let Err(err) = write_frame(&mut remote_write, CMD_FIN, stream_id, &[]).await {
                             debug!("anytls inbound send FIN failed (src={src_addr}): {err}");
                         }
@@ -459,18 +463,13 @@ async fn handle_tcp_relay(
                         cancel_a.cancel();
                         break;
                     }
-                    let mut psh_header = bytes::BytesMut::with_capacity(7);
-                    psh_header.put_u8(CMD_PSH);
-                    psh_header.put_u32(stream_id);
-                    psh_header.put_u16(n as u16);
-                    // Write header + data together to reduce syscalls.
-                    if let Err(err) = remote_write.write_all(&psh_header).await {
-                        debug!("anytls inbound PSH header write failed (src={src_addr}): {err}");
-                        cancel_a.cancel();
-                        break;
-                    }
-                    if let Err(err) = remote_write.write_all(&buf[..n]).await {
-                        debug!("anytls inbound PSH data write failed (src={src_addr}): {err}");
+                    buf[..7].copy_from_slice(&super::super::encode_header(
+                        CMD_PSH,
+                        stream_id,
+                        n as u16,
+                    ));
+                    if let Err(err) = remote_write.write_all(&buf[..7 + n]).await {
+                        debug!("anytls inbound PSH write failed (src={src_addr}): {err}");
                         cancel_a.cancel();
                         break;
                     }

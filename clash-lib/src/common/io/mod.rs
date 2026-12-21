@@ -205,9 +205,6 @@ impl CopyBuffer {
                     self.bytes_since_yield =
                         self.bytes_since_yield.saturating_add(i as u64);
                     self.need_flush = true;
-                    // Idle timeout only needs resetting on read progress:
-                    // writes only happen for bytes already read, and resetting
-                    // the timer wheel on every chunk was pure per-chunk cost.
                 }
 
                 if self.bytes_since_yield >= YIELD_EVERY_BYTES {
@@ -222,6 +219,21 @@ impl CopyBuffer {
                 self.pos <= self.cap,
                 "writer returned length larger than input slice"
             );
+
+            // Reset the idle timer once a whole buffer has been drained.
+            // Draining a full buffer into a slow/backpressured writer can
+            // legitimately take longer than the idle timeout; that is
+            // progress, not an idle connection. Doing this once per buffer
+            // (instead of per poll_write chunk) keeps timer-wheel churn low.
+            if self.pos == self.cap && self.pos > 0 {
+                if let (Some(timeout), Some(duration)) =
+                    (idle_timeout.as_mut(), idle_timeout_duration)
+                {
+                    timeout
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + duration);
+                }
+            }
 
             // If we've written all the data and we've seen EOF, flush out the
             // data and finish the transfer.

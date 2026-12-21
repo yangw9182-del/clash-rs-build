@@ -51,7 +51,11 @@ const STREAM_ID: u32 = 1;
 
 /// Builds the 7-byte AnyTLS frame header:
 /// `[cmd:1B][stream_id:4B][data_len:2B]` (big-endian).
-fn encode_header(command: u8, stream_id: u32, data_len: u16) -> [u8; 7] {
+pub(crate) fn encode_header(
+    command: u8,
+    stream_id: u32,
+    data_len: u16,
+) -> [u8; 7] {
     let sid = stream_id.to_be_bytes();
     let len = data_len.to_be_bytes();
     [command, sid[0], sid[1], sid[2], sid[3], len[0], len[1]]
@@ -92,7 +96,8 @@ static RELAY_BUFFER_SIZE_CONFIG: std::sync::atomic::AtomicUsize =
 
 /// Set the global AnyTLS buffer sizes. Called during config loading.
 /// Validates sizes: `duplex` must be > 0, and `relay` must be in
-/// `1..=u16::MAX`.
+/// `1..=MAX_FRAME_PAYLOAD` (one frame must fit in a single TLS record;
+/// inbound sessions allocate a relay buffer of this size per connection).
 pub fn set_buffer_config(duplex: usize, relay: usize) {
     let duplex = if duplex > 0 {
         duplex
@@ -103,12 +108,12 @@ pub fn set_buffer_config(duplex: usize, relay: usize) {
         );
         DEFAULT_DUPLEX_BUFFER_SIZE
     };
-    let relay = if (1..=u16::MAX as usize).contains(&relay) {
+    let relay = if (1..=MAX_FRAME_PAYLOAD).contains(&relay) {
         relay
     } else {
         warn!(
-            "invalid AnyTLS relay buffer size: {}, using default {}",
-            relay, DEFAULT_RELAY_BUFFER_SIZE
+            "invalid AnyTLS relay buffer size: {} (valid 1..={}), using default {}",
+            relay, MAX_FRAME_PAYLOAD, DEFAULT_RELAY_BUFFER_SIZE
         );
         DEFAULT_RELAY_BUFFER_SIZE
     };
@@ -326,7 +331,7 @@ impl AsyncRead for AnyTlsStream {
                             return Poll::Ready(Ok(()));
                         }
                         CMD_ALERT => {
-                            warn!("anytls {} alert", this.name);
+                            warn!("anytls {} alert ({} bytes)", this.name, len);
                             this.read_phase = ReadPhase::Alert;
                         }
                         // v2 control/padding-scheme frames WASTE(0),
@@ -438,8 +443,10 @@ impl AsyncWrite for AnyTlsStream {
         }
         ready!(this.poll_drain_out(cx))?;
         // Flush the FIN frame, but keep the TLS session open for reading: the
-        // peer may still send data until it sends its own CMD_FIN/EOF. The
-        // underlying TLS stream is shut down when the stream is dropped.
+        // peer may still send data until it sends its own CMD_FIN/EOF. Do not
+        // call poll_shutdown on the underlying TLS writer here: that would
+        // send close_notify and could make the server tear down the connection
+        // before our read direction has finished.
         ready!(Pin::new(&mut this.writer).poll_flush(cx))?;
         this.shutdown_done = true;
         Poll::Ready(Ok(()))
