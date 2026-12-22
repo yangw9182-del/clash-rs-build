@@ -90,7 +90,7 @@ async fn update_geo(
 
 async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
     let components = state.components.read().unwrap().clone();
-    let run_mode = components.dispatcher.get_mode().await;
+    let run_mode = components.dispatcher.get_mode();
     let inbound_manager = components.inbound_manager.clone();
 
     let ports = inbound_manager.get_ports().await;

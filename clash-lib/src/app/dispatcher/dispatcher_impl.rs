@@ -22,7 +22,10 @@ use std::{
     collections::HashMap,
     fmt::{Debug, Formatter},
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle};
@@ -42,7 +45,7 @@ pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
     router: ArcRouter,
     resolver: ThreadSafeDNSResolver,
-    mode: Arc<RwLock<RunMode>>,
+    mode: Arc<AtomicU8>,
     manager: Arc<Manager>,
     tcp_buffer_size: usize,
 }
@@ -66,7 +69,7 @@ impl Dispatcher {
             outbound_manager,
             router,
             resolver,
-            mode: Arc::new(RwLock::new(mode)),
+            mode: Arc::new(AtomicU8::new(run_mode_to_u8(mode))),
             manager: statistics_manager,
             tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
         }
@@ -75,11 +78,11 @@ impl Dispatcher {
     pub async fn set_mode(&self, mode: RunMode) {
         info!("run mode switched to {}", mode);
 
-        *self.mode.write().await = mode;
+        self.mode.store(run_mode_to_u8(mode), Ordering::Relaxed);
     }
 
-    pub async fn get_mode(&self) -> RunMode {
-        *self.mode.read().await
+    pub fn get_mode(&self) -> RunMode {
+        run_mode_from_u8(self.mode.load(Ordering::Relaxed))
     }
 
     /// Dial a connection originating in the core using the active routing
@@ -90,7 +93,7 @@ impl Dispatcher {
     ) -> std::io::Result<super::BoxedInstrumentedStream> {
         let (_, handler, _) = select_outbound(
             &mut sess,
-            self.get_mode().await,
+            self.get_mode(),
             &self.router,
             &self.outbound_manager,
             None,
@@ -124,7 +127,7 @@ impl Dispatcher {
 
         sess.destination = dest;
 
-        let mode = *self.mode.read().await;
+        let mode = self.get_mode();
         let Some((outbound_name, handler, rule)) = select_outbound(
             &mut sess,
             mode,
@@ -336,7 +339,7 @@ impl Dispatcher {
                 sess.destination = dest.clone();
                 sess.inbound_user = packet.inbound_user.clone();
 
-                let mode = *mode.read().await;
+                let mode = run_mode_from_u8(mode.load(Ordering::Relaxed));
 
                 let Some((outbound_name, handler, rule)) = select_outbound(
                     &mut sess,
@@ -358,7 +361,7 @@ impl Dispatcher {
                         None
                     };
                 let key = OutboundHandleKey {
-                    outbound_name,
+                    outbound_name: outbound_name.to_string(),
                     src_addr: packet.src_addr.clone().must_into_socket_addr(),
                 };
                 let handlers =
@@ -454,13 +457,29 @@ impl Dispatcher {
     }
 }
 
+fn run_mode_to_u8(mode: RunMode) -> u8 {
+    match mode {
+        RunMode::Global => 0,
+        RunMode::Rule => 1,
+        RunMode::Direct => 2,
+    }
+}
+
+fn run_mode_from_u8(v: u8) -> RunMode {
+    match v {
+        0 => RunMode::Global,
+        2 => RunMode::Direct,
+        _ => RunMode::Rule,
+    }
+}
+
 async fn select_outbound<'a>(
     sess: &mut Session,
     mode: RunMode,
     router: &'a ArcRouter,
     mgr: &ThreadSafeOutboundManager,
-    proxy: Option<&str>,
-) -> Option<(String, AnyOutboundHandler, Option<&'a RuleEntry>)> {
+    proxy: Option<&'a str>,
+) -> Option<(&'a str, AnyOutboundHandler, Option<&'a RuleEntry>)> {
     let (outbound_name, rule) = match (proxy, mode) {
         (Some(name), _) => (name, None),
         (None, RunMode::Global) => (PROXY_GLOBAL, None),
@@ -478,11 +497,9 @@ async fn select_outbound<'a>(
             ),
         }
     }
-    let outbound_name = outbound_name.to_string();
-
     debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
-    let handler = match mgr.get_outbound(&outbound_name).await {
+    let handler = match mgr.get_outbound(outbound_name).await {
         Some(h) => h,
         None if proxy.is_some() => {
             warn!("tunnel proxy {outbound_name} is unavailable");

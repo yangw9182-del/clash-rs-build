@@ -466,6 +466,9 @@ pub struct Handler {
     /// fastest() returns it without auto-switching None = auto mode
     /// (default)
     manual_lock: Mutex<Option<String>>,
+    /// Mirrors `manual_lock.is_some()` so the per-connection fast path can
+    /// skip the mutex and Option<String> clone when auto mode is active.
+    has_manual_lock: AtomicBool,
     /// Passive failure circuit breaker state
     circuit_breaker: Mutex<CircuitBreakerState>,
     /// Hot-path cache so per-connection selection does not rescan all nodes.
@@ -497,6 +500,7 @@ impl Handler {
             adaptive_state: Mutex::new(AdaptiveState::new(tolerance)),
             force_switch: AtomicBool::new(false),
             manual_lock: Mutex::new(None),
+            has_manual_lock: AtomicBool::new(false),
             circuit_breaker: Mutex::new(CircuitBreakerState::new()),
             fast_path: Mutex::new(FastPath::new()),
         }
@@ -591,7 +595,11 @@ impl Handler {
         //   * an explicit epoch bump from a breaker trip or flush
         if !touch && !self.force_switch.load(Ordering::Relaxed) {
             let round = proxy_manager.check_round();
-            let lock = self.manual_lock.lock().ok().and_then(|l| l.clone());
+            let lock = if self.has_manual_lock.load(Ordering::SeqCst) {
+                self.manual_lock.lock().ok().and_then(|l| l.clone())
+            } else {
+                None
+            };
             let traffic_skip = traffic_skip_active();
 
             if let Ok(mut cache) = self.fast_path.lock() {
@@ -682,6 +690,7 @@ impl Handler {
                 return Some(proxy.clone());
             } else {
                 *lock = None;
+                self.has_manual_lock.store(false, Ordering::SeqCst);
                 warn!(
                     locked_name = locked_name,
                     "manual_lock: node no longer exists, lock cleared"
@@ -1077,6 +1086,7 @@ impl GroupProxyAPIResponse for Handler {
         if let Ok(mut lock) = self.manual_lock.lock()
             && let Some(locked) = lock.take()
         {
+            self.has_manual_lock.store(false, Ordering::SeqCst);
             warn!(node = locked, "force_fastest: manual lock cleared, resuming auto mode");
         }
         self.force_switch.store(true, Ordering::Relaxed);
@@ -1110,6 +1120,7 @@ impl SelectorControl for Handler {
         {
             if let Ok(mut lock) = self.manual_lock.lock() {
                 *lock = None;
+                self.has_manual_lock.store(false, Ordering::SeqCst);
                 warn!("manual_lock: cleared, resuming auto mode");
                 drop(lock);
                 self.invalidate_fast_path();
@@ -1124,6 +1135,7 @@ impl SelectorControl for Handler {
         {
             if let Ok(mut lock) = self.manual_lock.lock() {
                 *lock = Some(proxy.name().to_string());
+                self.has_manual_lock.store(true, Ordering::SeqCst);
                 self.fastest_proxy_index
                     .store(idx as u16, Ordering::Relaxed);
                 warn!(node = name, "manual_lock: locked to node");

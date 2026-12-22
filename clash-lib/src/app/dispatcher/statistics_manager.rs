@@ -50,6 +50,12 @@ impl ProxyChain {
     pub async fn snapshot(&self) -> Vec<String> {
         self.0.read().await.clone()
     }
+
+    /// Non-blocking snapshot for the untrack fast path.  Returns `None` when
+    /// another task currently holds the lock (the caller falls back to spawn).
+    fn try_snapshot(&self) -> Option<Vec<String>> {
+        self.0.try_read().ok().map(|g| g.clone())
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -166,6 +172,17 @@ impl ClosedFlowInfo {
     /// `session_holder` and `proxy_chain_holder` are NOT carried over.
     pub async fn from_tracker_info(info: &TrackerInfo) -> Self {
         let chain = info.proxy_chain_holder.snapshot().await;
+        Self::with_chain(info, chain)
+    }
+
+    /// Non-blocking variant used by the inline untrack path.  Returns `None`
+    /// when the proxy chain lock is contended.
+    fn try_from_tracker_info(info: &TrackerInfo) -> Option<Self> {
+        let chain = info.proxy_chain_holder.try_snapshot()?;
+        Some(Self::with_chain(info, chain))
+    }
+
+    fn with_chain(info: &TrackerInfo, chain: Vec<String>) -> Self {
         Self {
             uuid: info.uuid,
             upload_total: info.upload_total.load(Ordering::Acquire),
@@ -381,6 +398,118 @@ impl Manager {
     /// When the connection has an inbound_user, its final byte counts are
     /// accumulated into `user_period_stats` so they survive connection close.
     pub fn untrack(&self, id: uuid::Uuid) {
+        // Fast path: finish inline when the maps are not contended (the
+        // common case for short-lived connections).  This avoids allocating
+        // and scheduling a task on every close and frees the TrackerInfo
+        // before the caller returns.  Contended paths fall back to spawning.
+        // Lock order: connections is released before user_period_stats or
+        // closed_flows are acquired (drain_user_stats takes
+        // user_period_stats -> connections; holding both orders would
+        // deadlock).
+        let removed = match self.connections.try_lock() {
+            Ok(mut connections) => Some(
+                connections
+                    .remove(&id)
+                    .map(|(tracked, _)| tracked.tracker_info()),
+            ),
+            Err(_) => None,
+        };
+        let info = match removed {
+            None => {
+                self.untrack_spawn(id);
+                return;
+            }
+            Some(None) => return,
+            Some(Some(info)) => info,
+        };
+
+        // Phase 2: update user stats (no connections lock held).
+        let upload = info.user_upload.swap(0, Ordering::AcqRel);
+        let download = info.user_download.swap(0, Ordering::AcqRel);
+        if let Some(ref user) = info.session_holder.inbound_user
+            && (upload > 0 || download > 0)
+        {
+            match self.user_period_stats.try_lock() {
+                Ok(mut stats) => {
+                    let entry = stats
+                        .entry(user.clone())
+                        .or_insert_with(UserTraffic::default);
+                    entry.upload += upload;
+                    entry.download += download;
+                }
+                Err(_) => {
+                    self.untrack_tail_spawn(info, upload, download);
+                    return;
+                }
+            }
+        }
+
+        // Phase 3: push lightweight ClosedFlowInfo to closed_flows.
+        // User stats were already applied above, so pass 0/0 to the spawned
+        // fallback to avoid counting them twice.
+        let Some(flow) = ClosedFlowInfo::try_from_tracker_info(&info) else {
+            self.untrack_tail_spawn(info, 0, 0);
+            return;
+        };
+        drop(info);
+        if let Ok(mut ring) = self.closed_flows.try_lock() {
+            let cap = closed_flows_cap();
+            ring.push_back(flow);
+            while ring.len() > cap {
+                ring.pop_front();
+            }
+        } else {
+            self.push_flow_spawn(flow);
+        }
+    }
+
+    /// Spawned fallback for the contended fast path: only the ring push is
+    /// still pending (user stats and flow are already done).  When `upload`
+    /// and `download` are non-zero the user stats update is retried here.
+    fn untrack_tail_spawn(
+        &self,
+        info: Arc<TrackerInfo>,
+        upload: u64,
+        download: u64,
+    ) {
+        let user_period_stats = self.user_period_stats.clone();
+        let closed_flows = self.closed_flows.clone();
+        tokio::spawn(async move {
+            if let Some(ref user) = info.session_holder.inbound_user
+                && (upload > 0 || download > 0)
+            {
+                let mut stats = user_period_stats.lock().await;
+                let entry = stats
+                    .entry(user.clone())
+                    .or_insert_with(UserTraffic::default);
+                entry.upload += upload;
+                entry.download += download;
+            }
+            let flow = ClosedFlowInfo::from_tracker_info(&info).await;
+            drop(info);
+            let mut ring = closed_flows.lock().await;
+            let cap = closed_flows_cap();
+            ring.push_back(flow);
+            while ring.len() > cap {
+                ring.pop_front();
+            }
+        });
+    }
+
+    fn push_flow_spawn(&self, flow: ClosedFlowInfo) {
+        let closed_flows = self.closed_flows.clone();
+        tokio::spawn(async move {
+            let mut ring = closed_flows.lock().await;
+            let cap = closed_flows_cap();
+            ring.push_back(flow);
+            while ring.len() > cap {
+                ring.pop_front();
+            }
+        });
+    }
+
+    /// Async fallback used when the connections map is contended.
+    fn untrack_spawn(&self, id: uuid::Uuid) {
         let connections = self.connections.clone();
         let user_period_stats = self.user_period_stats.clone();
         let closed_flows = self.closed_flows.clone();
