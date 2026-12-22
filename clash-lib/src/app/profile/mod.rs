@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -139,7 +142,17 @@ impl FakeIpAge {
 }
 
 #[derive(Clone)]
-pub struct ThreadSafeCacheFile(Arc<tokio::sync::RwLock<CacheFile>>);
+pub struct ThreadSafeCacheFile {
+    inner: Arc<tokio::sync::RwLock<CacheFile>>,
+    /// Set by every mutator; consumed by the periodic writer below.
+    ///
+    /// Without this the background task cloned, serialized and rewrote the
+    /// whole (typically several hundred KB) cache file every 10 s even when
+    /// nothing had changed, burning CPU on a busy tick and flash write
+    /// cycles on routers.  The writer only does work when a mutation landed
+    /// since the previous successful write.
+    dirty: Arc<AtomicBool>,
+}
 
 impl ThreadSafeCacheFile {
     pub fn new(path: &str, store_selected: bool) -> Self {
@@ -147,15 +160,24 @@ impl ThreadSafeCacheFile {
             path,
             store_selected,
         )));
+        let dirty = Arc::new(AtomicBool::new(false));
 
         let path = path.to_string();
         let store_clone = store.clone();
+        let dirty_clone = dirty.clone();
 
         if store_selected {
             tokio::spawn(async move {
                 let store = store_clone;
+                let dirty = dirty_clone;
                 loop {
                     tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+                    // Take ownership of pending changes *before* cloning the
+                    // db: a mutator that races with the write re-sets the
+                    // flag and the next tick persists it (never lost).
+                    if !dirty.swap(false, Ordering::AcqRel) {
+                        continue;
+                    }
                     let r = store.read().await;
                     let db = r.db.clone();
                     drop(r);
@@ -163,6 +185,8 @@ impl ThreadSafeCacheFile {
                     let s = match serde_yaml::to_string(&db) {
                         Ok(s) => s,
                         Err(e) => {
+                            // Re-arm so the next tick retries.
+                            dirty.store(true, Ordering::Release);
                             error!("failed to serialize cache file: {}", e);
                             continue;
                         }
@@ -170,6 +194,8 @@ impl ThreadSafeCacheFile {
 
                     match tokio::fs::write(&path, s).await {
                         Err(e) => {
+                            // Re-arm so the next tick retries.
+                            dirty.store(true, Ordering::Release);
                             error!("failed to write cache file: {}", e);
                         }
                         _ => {
@@ -180,18 +206,25 @@ impl ThreadSafeCacheFile {
             });
         }
 
-        Self(store)
+        Self { inner: store, dirty }
+    }
+
+    /// Mark the persisted state as changed.  Cheap (one atomic store).
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
 
     pub async fn set_selected(&self, group: &str, server: &str) {
-        let mut g = self.0.write().await;
+        let mut g = self.inner.write().await;
         if g.store_selected() {
             g.set_selected(group, server);
+            drop(g);
+            self.mark_dirty();
         }
     }
 
     pub async fn get_selected(&self, group: &str) -> Option<String> {
-        let g = self.0.read().await;
+        let g = self.inner.read().await;
         if g.store_selected() {
             g.db.selected.get(group).cloned()
         } else {
@@ -201,7 +234,7 @@ impl ThreadSafeCacheFile {
 
     #[allow(dead_code)]
     pub async fn get_selected_map(&self) -> HashMap<String, String> {
-        let g = self.0.read().await;
+        let g = self.inner.read().await;
         if g.store_selected() {
             g.get_selected_map()
         } else {
@@ -210,11 +243,13 @@ impl ThreadSafeCacheFile {
     }
 
     pub async fn set_ip_to_host(&self, ip: &str, host: &str) {
-        self.0.write().await.set_ip_to_host(ip, host);
+        self.inner.write().await.set_ip_to_host(ip, host);
+        self.mark_dirty();
     }
 
     pub async fn set_host_to_ip(&self, host: &str, ip: &str) {
-        self.0.write().await.set_host_to_ip(host, ip);
+        self.inner.write().await.set_host_to_ip(host, ip);
+        self.mark_dirty();
     }
 
     /// Insert both directions of a fake-IP pair under one lock.
@@ -228,25 +263,28 @@ impl ThreadSafeCacheFile {
     /// reverse-lookup LRU only lives 3s) then hit the "plain IP" path in the
     /// dispatcher and sat in the 10s connect timeout.
     pub async fn set_fake_ip_pair(&self, ip: &str, host: &str) {
-        self.0.write().await.set_fake_ip_pair(ip, host);
+        self.inner.write().await.set_fake_ip_pair(ip, host);
+        self.mark_dirty();
     }
 
     pub async fn get_fake_ip(&self, ip_or_host: &str) -> Option<String> {
-        self.0.write().await.get_fake_ip(ip_or_host)
+        self.inner.write().await.get_fake_ip(ip_or_host)
     }
 
     /// (live pairs, capacity) for the /memory API.
     pub async fn fake_ip_stats(&self) -> (usize, usize) {
-        let g = self.0.read().await;
+        let g = self.inner.read().await;
         (g.fake_ip_len(), g.fake_ip_capacity())
     }
 
     pub async fn delete_fake_ip_pair(&self, ip: &str, host: &str) {
-        self.0.write().await.delete_fake_ip_pair(ip, host);
+        self.inner.write().await.delete_fake_ip_pair(ip, host);
+        self.mark_dirty();
     }
 
     pub async fn flush_fake_ip(&self) {
-        self.0.write().await.flush_fake_ip();
+        self.inner.write().await.flush_fake_ip();
+        self.mark_dirty();
     }
 
     /// Store smart proxy group statistics
@@ -255,8 +293,10 @@ impl ThreadSafeCacheFile {
         group_name: &str,
         stats: crate::proxy::group::smart::state::SmartStateData,
     ) {
-        let mut g = self.0.write().await;
+        let mut g = self.inner.write().await;
         g.set_smart_stats(group_name, stats);
+        drop(g);
+        self.mark_dirty();
     }
 
     /// Get smart proxy group statistics
@@ -264,7 +304,7 @@ impl ThreadSafeCacheFile {
         &self,
         group_name: &str,
     ) -> Option<crate::proxy::group::smart::state::SmartStateData> {
-        let g = self.0.read().await;
+        let g = self.inner.read().await;
         g.get_smart_stats(group_name)
     }
 }
