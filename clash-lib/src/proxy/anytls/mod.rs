@@ -1,19 +1,10 @@
 use erased_serde::Serialize as ErasedSerialize;
-use std::{
-    collections::HashMap,
-    io,
-    mem::MaybeUninit,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll, ready},
-};
+use std::{collections::HashMap, io, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use sha2::{Digest, Sha256};
-use tokio::io::{
-    AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf,
-};
+use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use crate::{
@@ -31,22 +22,35 @@ use crate::{
 
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyStream,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
+#[cfg(test)]
+use super::ProxyStream;
+#[cfg(test)]
+use tokio::io::{AsyncRead, AsyncWrite};
 mod datagram;
 use datagram::OutboundDatagramAnytls;
 pub mod inbound;
+mod session;
 
 // AnyTLS frame command bytes (see the anytls protocol spec).
-// WASTE(0), SYN(1), SETTINGS(4), UPDATE_PADDING_SCHEME(6) and
-// SERVER_SETTINGS(10) are not delivered to the application.
+// SYN/PSH/FIN carry stream data; SETTINGS/SERVER_SETTINGS/UPDATE_PADDING_SCHEME
+// and the heartbeat frames are handled by the multiplexed session; WASTE is
+// discarded.
+const CMD_WASTE: u8 = 0;
 const CMD_SYN: u8 = 1;
 const CMD_PSH: u8 = 2;
 const CMD_FIN: u8 = 3;
 const CMD_SETTINGS: u8 = 4;
 const CMD_ALERT: u8 = 5;
-/// Stream ID used for our single-stream multiplexing.
+const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
+const CMD_SYNACK: u8 = 7;
+const CMD_HEART_REQUEST: u8 = 8;
+const CMD_HEART_RESPONSE: u8 = 9;
+const CMD_SERVER_SETTINGS: u8 = 10;
+/// Stream ID used by the single-stream fallback (`single_stream::AnyTlsStream`).
+#[cfg(test)]
 const STREAM_ID: u32 = 1;
 
 /// Builds the 7-byte AnyTLS frame header:
@@ -138,331 +142,342 @@ pub(crate) fn relay_buffer_size() -> usize {
     RELAY_BUFFER_SIZE_CONFIG.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Discard buffer used when skipping frames that are not delivered to the
-/// application (control frames, unknown commands, frames for other streams).
-const DISCARD_BUF_SIZE: usize = 512;
+#[cfg(test)]
+mod single_stream {
+    use super::*;
+    use std::{
+        mem::MaybeUninit,
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 
-#[derive(Clone, Copy)]
-enum ReadPhase {
-    /// Reading the 7-byte frame header.
-    Header,
-    /// Skipping `remaining` bytes of a frame that is not delivered.
-    Discard { remaining: usize },
-    /// Delivering `remaining` bytes of a CMD_PSH payload.
-    Payload { remaining: usize },
-    /// A CMD_ALERT was received; return an error once already-delivered
-    /// bytes of this call have been returned.
-    Alert,
-    /// Peer sent CMD_FIN or closed the connection.
-    Eof,
-}
+    /// Discard buffer used when skipping frames that are not delivered to the
+    /// application (control frames, unknown commands, frames for other streams).
+    const DISCARD_BUF_SIZE: usize = 512;
 
-/// Adapts the AnyTLS frame protocol directly onto the split TLS stream,
-/// without an intermediate duplex pipe or relay tasks.
-///
-/// Both halves share one `tokio::io::split` mutex, so read and write polls
-/// performed sequentially from a single owner (e.g. `copy_bidirectional`)
-/// cannot deadlock: every poll either completes or releases the mutex.
-struct AnyTlsStream {
-    name: String,
-    reader: ReadHalf<AnyStream>,
-    writer: WriteHalf<AnyStream>,
-    read_phase: ReadPhase,
-    /// Header assembly buffer; `hdr[..hdr_len]` is valid.
-    hdr: [u8; 7],
-    hdr_len: usize,
-    /// Largest payload placed in one outgoing PSH frame. Never above one TLS
-    /// record minus the frame header.
-    max_payload: usize,
-    /// Outgoing frame staged for writing; `out[out_pos..]` is unsent.
-    out: Vec<u8>,
-    out_pos: usize,
-    fin_queued: bool,
-    shutdown_done: bool,
-}
+    #[derive(Clone, Copy)]
+    enum ReadPhase {
+        /// Reading the 7-byte frame header.
+        Header,
+        /// Skipping `remaining` bytes of a frame that is not delivered.
+        Discard { remaining: usize },
+        /// Delivering `remaining` bytes of a CMD_PSH payload.
+        Payload { remaining: usize },
+        /// A CMD_ALERT was received; return an error once already-delivered
+        /// bytes of this call have been returned.
+        Alert,
+        /// Peer sent CMD_FIN or closed the connection.
+        Eof,
+    }
 
-impl AnyTlsStream {
-    fn new(
+    /// Adapts the AnyTLS frame protocol directly onto the split TLS stream,
+    /// without an intermediate duplex pipe or relay tasks.
+    ///
+    /// Both halves share one `tokio::io::split` mutex, so read and write polls
+    /// performed sequentially from a single owner (e.g. `copy_bidirectional`)
+    /// cannot deadlock: every poll either completes or releases the mutex.
+    pub(super) struct AnyTlsStream {
         name: String,
         reader: ReadHalf<AnyStream>,
         writer: WriteHalf<AnyStream>,
-    ) -> Self {
-        Self {
-            name,
-            reader,
-            writer,
-            read_phase: ReadPhase::Header,
-            hdr: [0u8; 7],
-            hdr_len: 0,
-            max_payload: relay_buffer_size().clamp(1, MAX_FRAME_PAYLOAD),
-            out: Vec::new(),
-            out_pos: 0,
-            fin_queued: false,
-            shutdown_done: false,
+        read_phase: ReadPhase,
+        /// Header assembly buffer; `hdr[..hdr_len]` is valid.
+        hdr: [u8; 7],
+        hdr_len: usize,
+        /// Largest payload placed in one outgoing PSH frame. Never above one TLS
+        /// record minus the frame header.
+        max_payload: usize,
+        /// Outgoing frame staged for writing; `out[out_pos..]` is unsent.
+        out: Vec<u8>,
+        out_pos: usize,
+        fin_queued: bool,
+        shutdown_done: bool,
+    }
+
+    impl AnyTlsStream {
+        pub(super) fn new(
+            name: String,
+            reader: ReadHalf<AnyStream>,
+            writer: WriteHalf<AnyStream>,
+        ) -> Self {
+            Self {
+                name,
+                reader,
+                writer,
+                read_phase: ReadPhase::Header,
+                hdr: [0u8; 7],
+                hdr_len: 0,
+                max_payload: relay_buffer_size().clamp(1, MAX_FRAME_PAYLOAD),
+                out: Vec::new(),
+                out_pos: 0,
+                fin_queued: false,
+                shutdown_done: false,
+            }
+        }
+
+        /// Phase after a frame whose payload will not be delivered.
+        fn skip_phase(len: usize) -> ReadPhase {
+            if len == 0 {
+                ReadPhase::Header
+            } else {
+                ReadPhase::Discard { remaining: len }
+            }
+        }
+
+        /// Writes as much of `out` as possible, retaining any remainder in
+        /// `out[out_pos..]` for the next poll.
+        fn poll_drain_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let Self {
+                writer,
+                out,
+                out_pos,
+                ..
+            } = self;
+            while *out_pos < out.len() {
+                let n = match Pin::new(&mut *writer).poll_write(cx, &out[*out_pos..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "anytls stream write zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => n,
+                };
+                *out_pos += n;
+            }
+            out.clear();
+            *out_pos = 0;
+            Poll::Ready(Ok(()))
         }
     }
 
-    /// Phase after a frame whose payload will not be delivered.
-    fn skip_phase(len: usize) -> ReadPhase {
-        if len == 0 {
-            ReadPhase::Header
-        } else {
-            ReadPhase::Discard { remaining: len }
-        }
-    }
-
-    /// Writes as much of `out` as possible, retaining any remainder in
-    /// `out[out_pos..]` for the next poll.
-    fn poll_drain_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Self {
-            writer,
-            out,
-            out_pos,
-            ..
-        } = self;
-        while *out_pos < out.len() {
-            let n = match Pin::new(&mut *writer).poll_write(cx, &out[*out_pos..]) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "anytls stream write zero",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => n,
-            };
-            *out_pos += n;
-        }
-        out.clear();
-        *out_pos = 0;
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncRead for AnyTlsStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let start = buf.filled().len();
-        loop {
+    impl AsyncRead for AnyTlsStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            match this.read_phase {
-                ReadPhase::Eof => return Poll::Ready(Ok(())),
-                ReadPhase::Alert => {
-                    if buf.filled().len() > start {
-                        return Poll::Ready(Ok(()));
-                    }
-                    this.read_phase = ReadPhase::Eof;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "anytls alert",
-                    )));
+            let start = buf.filled().len();
+            loop {
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
                 }
-                ReadPhase::Discard { remaining } => {
-                    let n = {
-                        let take = remaining.min(DISCARD_BUF_SIZE);
-                        let mut scratch =
-                            [MaybeUninit::<u8>::uninit(); DISCARD_BUF_SIZE];
-                        let mut rb = ReadBuf::uninit(&mut scratch[..take]);
-                        match Pin::new(&mut this.reader).poll_read(cx, &mut rb) {
-                            Poll::Pending => {
-                                return if buf.filled().len() > start {
-                                    Poll::Ready(Ok(()))
-                                } else {
-                                    Poll::Pending
-                                };
-                            }
-                            Poll::Ready(Err(err)) => {
-                                return Poll::Ready(Err(err));
-                            }
-                            Poll::Ready(Ok(())) => rb.filled().len(),
+                match this.read_phase {
+                    ReadPhase::Eof => return Poll::Ready(Ok(())),
+                    ReadPhase::Alert => {
+                        if buf.filled().len() > start {
+                            return Poll::Ready(Ok(()));
                         }
-                    };
-                    if n == 0 {
                         this.read_phase = ReadPhase::Eof;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "anytls alert",
+                        )));
                     }
-                    this.read_phase = Self::skip_phase(remaining - n);
-                }
-                ReadPhase::Header => {
-                    let n = {
-                        let off = this.hdr_len;
-                        let mut hb = ReadBuf::new(&mut this.hdr[off..]);
-                        match Pin::new(&mut this.reader).poll_read(cx, &mut hb) {
-                            Poll::Pending => {
-                                return if buf.filled().len() > start {
-                                    Poll::Ready(Ok(()))
-                                } else {
-                                    Poll::Pending
-                                };
+                    ReadPhase::Discard { remaining } => {
+                        let n = {
+                            let take = remaining.min(DISCARD_BUF_SIZE);
+                            let mut scratch =
+                                [MaybeUninit::<u8>::uninit(); DISCARD_BUF_SIZE];
+                            let mut rb = ReadBuf::uninit(&mut scratch[..take]);
+                            match Pin::new(&mut this.reader).poll_read(cx, &mut rb) {
+                                Poll::Pending => {
+                                    return if buf.filled().len() > start {
+                                        Poll::Ready(Ok(()))
+                                    } else {
+                                        Poll::Pending
+                                    };
+                                }
+                                Poll::Ready(Err(err)) => {
+                                    return Poll::Ready(Err(err));
+                                }
+                                Poll::Ready(Ok(())) => rb.filled().len(),
                             }
-                            Poll::Ready(Err(err)) => {
-                                return Poll::Ready(Err(err));
-                            }
-                            Poll::Ready(Ok(())) => hb.filled().len(),
-                        }
-                    };
-                    if n == 0 {
-                        this.read_phase = ReadPhase::Eof;
-                        return Poll::Ready(Ok(()));
-                    }
-                    this.hdr_len += n;
-                    if this.hdr_len < this.hdr.len() {
-                        continue;
-                    }
-                    let hdr = this.hdr;
-                    this.hdr_len = 0;
-                    let (cmd, stream_id, len) = decode_header(&hdr);
-                    let len = len as usize;
-                    if stream_id != STREAM_ID {
-                        this.read_phase = Self::skip_phase(len);
-                        continue;
-                    }
-                    match cmd {
-                        CMD_PSH => {
-                            this.read_phase = if len == 0 {
-                                ReadPhase::Header
-                            } else {
-                                ReadPhase::Payload { remaining: len }
-                            };
-                        }
-                        CMD_FIN => {
+                        };
+                        if n == 0 {
                             this.read_phase = ReadPhase::Eof;
                             return Poll::Ready(Ok(()));
                         }
-                        CMD_ALERT => {
-                            warn!("anytls {} alert ({} bytes)", this.name, len);
-                            this.read_phase = ReadPhase::Alert;
-                        }
-                        // v2 control/padding-scheme frames WASTE(0),
-                        // SYN(1), SETTINGS(4), UPDATE_PADDING_SCHEME(6),
-                        // SERVER_SETTINGS(10) and unknown commands: read and
-                        // discard the payload; we use a fixed no-padding
-                        // scheme.
-                        _ => {
-                            this.read_phase = Self::skip_phase(len);
-                        }
+                        this.read_phase = Self::skip_phase(remaining - n);
                     }
-                }
-                ReadPhase::Payload { remaining } => {
-                    let take = buf.remaining().min(remaining);
-                    let delivered = buf.filled().len() > start;
-                    // Read straight into the caller's buffer (no bounce
-                    // buffer, no pre-zeroing).
-                    let n = {
-                        let mut sub = buf.take(take);
-                        match Pin::new(&mut this.reader).poll_read(cx, &mut sub) {
-                            Poll::Pending => {
-                                return if delivered {
-                                    Poll::Ready(Ok(()))
+                    ReadPhase::Header => {
+                        let n = {
+                            let off = this.hdr_len;
+                            let mut hb = ReadBuf::new(&mut this.hdr[off..]);
+                            match Pin::new(&mut this.reader).poll_read(cx, &mut hb) {
+                                Poll::Pending => {
+                                    return if buf.filled().len() > start {
+                                        Poll::Ready(Ok(()))
+                                    } else {
+                                        Poll::Pending
+                                    };
+                                }
+                                Poll::Ready(Err(err)) => {
+                                    return Poll::Ready(Err(err));
+                                }
+                                Poll::Ready(Ok(())) => hb.filled().len(),
+                            }
+                        };
+                        if n == 0 {
+                            this.read_phase = ReadPhase::Eof;
+                            return Poll::Ready(Ok(()));
+                        }
+                        this.hdr_len += n;
+                        if this.hdr_len < this.hdr.len() {
+                            continue;
+                        }
+                        let hdr = this.hdr;
+                        this.hdr_len = 0;
+                        let (cmd, stream_id, len) = decode_header(&hdr);
+                        let len = len as usize;
+                        if stream_id != STREAM_ID {
+                            this.read_phase = Self::skip_phase(len);
+                            continue;
+                        }
+                        match cmd {
+                            CMD_PSH => {
+                                this.read_phase = if len == 0 {
+                                    ReadPhase::Header
                                 } else {
-                                    Poll::Pending
+                                    ReadPhase::Payload { remaining: len }
                                 };
                             }
-                            Poll::Ready(Err(err)) => {
-                                return Poll::Ready(Err(err));
+                            CMD_FIN => {
+                                this.read_phase = ReadPhase::Eof;
+                                return Poll::Ready(Ok(()));
                             }
-                            Poll::Ready(Ok(())) => sub.filled().len(),
+                            CMD_ALERT => {
+                                warn!("anytls {} alert ({} bytes)", this.name, len);
+                                this.read_phase = ReadPhase::Alert;
+                            }
+                            // v2 control/padding-scheme frames WASTE(0),
+                            // SYN(1), SETTINGS(4), UPDATE_PADDING_SCHEME(6),
+                            // SERVER_SETTINGS(10) and unknown commands: read and
+                            // discard the payload; we use a fixed no-padding
+                            // scheme.
+                            _ => {
+                                this.read_phase = Self::skip_phase(len);
+                            }
                         }
-                    };
-                    if n == 0 {
-                        this.read_phase = ReadPhase::Eof;
-                        return Poll::Ready(Ok(()));
                     }
-                    // SAFETY: `sub` reported `n` bytes as filled, so the
-                    // underlying reader initialized the first `n` bytes of
-                    // `buf`'s unfilled region.
-                    unsafe { buf.assume_init(n) };
-                    buf.advance(n);
-                    let left = remaining - n;
-                    this.read_phase = if left == 0 {
-                        ReadPhase::Header
-                    } else {
-                        ReadPhase::Payload { remaining: left }
-                    };
+                    ReadPhase::Payload { remaining } => {
+                        let take = buf.remaining().min(remaining);
+                        let delivered = buf.filled().len() > start;
+                        // Read straight into the caller's buffer (no bounce
+                        // buffer, no pre-zeroing).
+                        let n = {
+                            let mut sub = buf.take(take);
+                            match Pin::new(&mut this.reader).poll_read(cx, &mut sub) {
+                                Poll::Pending => {
+                                    return if delivered {
+                                        Poll::Ready(Ok(()))
+                                    } else {
+                                        Poll::Pending
+                                    };
+                                }
+                                Poll::Ready(Err(err)) => {
+                                    return Poll::Ready(Err(err));
+                                }
+                                Poll::Ready(Ok(())) => sub.filled().len(),
+                            }
+                        };
+                        if n == 0 {
+                            this.read_phase = ReadPhase::Eof;
+                            return Poll::Ready(Ok(()));
+                        }
+                        // SAFETY: `sub` reported `n` bytes as filled, so the
+                        // underlying reader initialized the first `n` bytes of
+                        // `buf`'s unfilled region.
+                        unsafe { buf.assume_init(n) };
+                        buf.advance(n);
+                        let left = remaining - n;
+                        this.read_phase = if left == 0 {
+                            ReadPhase::Header
+                        } else {
+                            ReadPhase::Payload { remaining: left }
+                        };
+                    }
                 }
             }
         }
     }
-}
 
-impl AsyncWrite for AnyTlsStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let this = self.get_mut();
-        if this.fin_queued || this.shutdown_done {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "anytls stream is shut down",
-            )));
-        }
-        ready!(this.poll_drain_out(cx))?;
-        let take = buf.len().min(this.max_payload);
-        let header = encode_header(CMD_PSH, STREAM_ID, take as u16);
-        this.out.clear();
-        this.out.reserve(7 + take);
-        this.out.extend_from_slice(&header);
-        this.out.extend_from_slice(&buf[..take]);
-        this.out_pos = 0;
-        match this.poll_drain_out(cx) {
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
-        }
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.poll_drain_out(cx))?;
-        Pin::new(&mut this.writer).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.shutdown_done {
-            return Poll::Ready(Ok(()));
-        }
-        ready!(this.poll_drain_out(cx))?;
-        if !this.fin_queued {
-            this.fin_queued = true;
+    impl AsyncWrite for AnyTlsStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let this = self.get_mut();
+            if this.fin_queued || this.shutdown_done {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "anytls stream is shut down",
+                )));
+            }
+            ready!(this.poll_drain_out(cx))?;
+            let take = buf.len().min(this.max_payload);
+            let header = encode_header(CMD_PSH, STREAM_ID, take as u16);
             this.out.clear();
-            this.out
-                .extend_from_slice(&encode_header(CMD_FIN, STREAM_ID, 0));
+            this.out.reserve(7 + take);
+            this.out.extend_from_slice(&header);
+            this.out.extend_from_slice(&buf[..take]);
             this.out_pos = 0;
+            match this.poll_drain_out(cx) {
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            }
         }
-        ready!(this.poll_drain_out(cx))?;
-        // Flush the FIN frame, but keep the TLS session open for reading: the
-        // peer may still send data until it sends its own CMD_FIN/EOF. Do not
-        // call poll_shutdown on the underlying TLS writer here: that would
-        // send close_notify and could make the server tear down the connection
-        // before our read direction has finished.
-        ready!(Pin::new(&mut this.writer).poll_flush(cx))?;
-        this.shutdown_done = true;
-        Poll::Ready(Ok(()))
-    }
-}
 
-impl ProxyStream for AnyTlsStream {}
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            ready!(this.poll_drain_out(cx))?;
+            Pin::new(&mut this.writer).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.shutdown_done {
+                return Poll::Ready(Ok(()));
+            }
+            ready!(this.poll_drain_out(cx))?;
+            if !this.fin_queued {
+                this.fin_queued = true;
+                this.out.clear();
+                this.out
+                    .extend_from_slice(&encode_header(CMD_FIN, STREAM_ID, 0));
+                this.out_pos = 0;
+            }
+            ready!(this.poll_drain_out(cx))?;
+            // Flush the FIN frame, but keep the TLS session open for reading: the
+            // peer may still send data until it sends its own CMD_FIN/EOF. Do not
+            // call poll_shutdown on the underlying TLS writer here: that would
+            // send close_notify and could make the server tear down the connection
+            // before our read direction has finished.
+            ready!(Pin::new(&mut this.writer).poll_flush(cx))?;
+            this.shutdown_done = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl ProxyStream for AnyTlsStream {}
+}
 
 pub struct HandlerOptions {
     pub name: String,
@@ -473,6 +488,11 @@ pub struct HandlerOptions {
     pub udp: bool,
     pub tls: Option<TransportLayer>,
     pub transport: Option<TransportLayer>,
+    /// Idle-session pool tuning (seconds); None uses anytls-go defaults.
+    pub idle_session_check_interval: Option<u64>,
+    pub idle_session_timeout: Option<u64>,
+    /// Minimum idle sessions kept alive by the pool (0 keeps none extra).
+    pub min_idle_session: Option<u64>,
 }
 
 pub struct Handler {
@@ -481,6 +501,8 @@ pub struct Handler {
     password_sha256: [u8; 32],
 
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
+    /// Shared pool of reusable AnyTLS sessions for this handler.
+    pool: Arc<session::SessionPool>,
 }
 
 impl_default_connector!(Handler);
@@ -499,33 +521,86 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         let password_sha256: [u8; 32] =
             Sha256::digest(opts.password.as_bytes()).into();
+        let pool = session::SessionPool::new(
+            opts.idle_session_check_interval,
+            opts.idle_session_timeout,
+            opts.min_idle_session,
+        );
         Self {
             opts,
             password_sha256,
             connector: Default::default(),
+            pool,
         }
     }
 
-    async fn inner_proxy_stream(
-        &self,
-        s: AnyStream,
-        sess: &Session,
-    ) -> io::Result<AnyStream> {
+    /// Wraps a raw dialed TCP stream in the configured TLS / transport layers
+    /// (without the AnyTLS handshake).
+    async fn wrap_transport(&self, s: AnyStream) -> io::Result<AnyStream> {
         let s = if let Some(tls_client) = self.opts.tls.as_ref() {
             tls_client.wrap(s).await?
         } else {
             s
         };
 
-        let s = if let Some(transport) = self.opts.transport.as_ref() {
-            transport.wrap(s).await?
+        if let Some(transport) = self.opts.transport.as_ref() {
+            transport.wrap(s).await
         } else {
-            s
-        };
+            Ok(s)
+        }
+    }
 
+    #[cfg(test)]
+    async fn inner_proxy_stream(
+        &self,
+        s: AnyStream,
+        sess: &Session,
+    ) -> io::Result<AnyStream> {
+        let s = self.wrap_transport(s).await?;
         self.open_anytls_stream(s, sess).await
     }
 
+    /// Opens a multiplexed stream, reusing the newest healthy idle TLS
+    /// session when available, otherwise dialing a fresh session.
+    async fn open_pooled_stream(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
+    ) -> io::Result<AnyStream> {
+        while let Some(idle) = self.pool.take_idle() {
+            match idle.open_stream(sess).await {
+                Ok(stream) => return Ok(Box::new(stream)),
+                Err(err) => {
+                    debug!(
+                        "anytls {}: idle session unusable: {}",
+                        self.opts.name, err
+                    );
+                }
+            }
+        }
+        let raw = connector
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
+            .await?;
+        let wrapped = self.wrap_transport(raw).await?;
+        let stream = session::MuxSession::start(
+            self.opts.name.clone(),
+            Arc::clone(&self.pool),
+            wrapped,
+            &self.password_sha256,
+            sess,
+        )
+        .await?;
+        Ok(Box::new(stream))
+    }
+
+    #[cfg(test)]
     async fn open_anytls_stream(
         &self,
         mut stream: AnyStream,
@@ -574,7 +649,7 @@ impl Handler {
         stream.flush().await?;
 
         let (remote_read, remote_write) = tokio::io::split(stream);
-        let app_stream: AnyStream = Box::new(AnyTlsStream::new(
+        let app_stream: AnyStream = Box::new(single_stream::AnyTlsStream::new(
             self.opts.name.clone(),
             remote_read,
             remote_write,
@@ -699,17 +774,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
-            .await?;
-
-        let s = self.inner_proxy_stream(stream, sess).await?;
+        let s = self.open_pooled_stream(sess, resolver, connector).await?;
         let chained = InstrumentedStreamWrapper::new(s);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
@@ -721,16 +786,6 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedDatagram> {
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
-            .await?;
-
         // AnyTLS UDP follows udp-over-tcp v2:
         // 1) open stream to sp.v2.udp-over-tcp.arpa
         // 2) send connect request (isConnect + real udp destination)
@@ -741,7 +796,9 @@ impl OutboundHandler for Handler {
             0,
         ))?;
 
-        let mut stream = self.inner_proxy_stream(stream, &proxy_sess).await?;
+        let mut stream = self
+            .open_pooled_stream(&proxy_sess, resolver, connector)
+            .await?;
         let request = Self::encode_uot_connect_request(&sess.destination);
         stream.write_all(&request).await?;
         stream.flush().await?;
@@ -866,6 +923,9 @@ mod tests {
                 None
             },
             transport: None,
+            idle_session_check_interval: None,
+            idle_session_timeout: None,
+            min_idle_session: None,
         })
     }
 
@@ -1328,6 +1388,178 @@ mod tests {
         );
     }
 
+    // ---- multiplexed session tests ----
+
+    async fn drain_handshake(server: &mut (impl AsyncReadExt + Unpin)) {
+        let mut hash_buf = [0u8; 32];
+        server.read_exact(&mut hash_buf).await.unwrap();
+        assert_eq!(&hash_buf, Sha256::digest(b"secret").as_slice());
+        assert_eq!(server.read_u16().await.unwrap(), 0);
+        let (cmd, sid, _) = read_frame_raw(server).await;
+        assert_eq!(cmd, CMD_SETTINGS);
+        assert_eq!(sid, 0);
+    }
+
+    fn mk_sess(dst: (&str, u16)) -> Session {
+        Session {
+            destination: SocksAddr::try_from((dst.0.to_owned(), dst.1)).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mux_reuses_idle_session_for_new_stream() {
+        let h = make_handler(false, false);
+        let sess1 = mk_sess(("1.2.3.4", 80));
+        let sess2 = mk_sess(("5.6.7.8", 443));
+        let (client, mut server) = duplex(65536);
+        let mut s1 = session::MuxSession::start(
+            "test".to_owned(),
+            Arc::clone(&h.pool),
+            Box::new(client),
+            &h.password_sha256,
+            &sess1,
+        )
+        .await
+        .unwrap();
+        drain_handshake(&mut server).await;
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_SYN, 1));
+        assert!(data.is_empty());
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_PSH, 1));
+        let mut expected = BytesMut::new();
+        sess1.destination.write_buf(&mut expected);
+        assert_eq!(data, expected.to_vec());
+
+        // server -> client data + FIN ends stream 1 and returns session to idle pool
+        Handler::write_frame(&mut server, CMD_PSH, 1, b"one").await.unwrap();
+        Handler::write_frame(&mut server, CMD_FIN, 1, &[]).await.unwrap();
+        let mut recv = Vec::new();
+        s1.read_to_end(&mut recv).await.unwrap();
+        assert_eq!(recv, b"one");
+        drop(s1);
+        // drop sends a FIN for sid 1; consume it
+        loop {
+            let (cmd, sid, _) = read_frame_raw(&mut server).await;
+            if cmd == CMD_FIN && sid == 1 {
+                break;
+            }
+        }
+        let idle = h.pool.take_idle().expect("session should be idle");
+        let mut s2 = idle.open_stream(&sess2).await.unwrap();
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_SYN, 2));
+        assert!(data.is_empty());
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_PSH, 2));
+        let mut expected = BytesMut::new();
+        sess2.destination.write_buf(&mut expected);
+        assert_eq!(data, expected.to_vec());
+
+        s2.write_all(b"two").await.unwrap();
+        s2.flush().await.unwrap();
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_PSH, 2));
+        assert_eq!(data, b"two");
+        Handler::write_frame(&mut server, CMD_PSH, 2, b"resp")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4];
+        s2.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"resp");
+    }
+
+    #[tokio::test]
+    async fn test_mux_heartbeat_and_synack_error() {
+        let h = make_handler(false, false);
+        let sess = mk_sess(("1.2.3.4", 80));
+        let (client, mut server) = duplex(65536);
+        let mut s1 = session::MuxSession::start(
+            "test".to_owned(),
+            Arc::clone(&h.pool),
+            Box::new(client),
+            &h.password_sha256,
+            &sess,
+        )
+        .await
+        .unwrap();
+        drain_handshake(&mut server).await;
+        read_frame_raw(&mut server).await; // SYN 1
+        read_frame_raw(&mut server).await; // PSH 1 dest
+
+        // Heartbeat request must be answered with a HeartResponse on the same sid.
+        Handler::write_frame(&mut server, CMD_HEART_REQUEST, 0, &[])
+            .await
+            .unwrap();
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_HEART_RESPONSE, 0));
+        assert!(data.is_empty());
+
+        // Non-empty SYNACK closes that stream with an error.
+        Handler::write_frame(&mut server, CMD_SYNACK, 1, b"denied")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4];
+        let err = s1.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        drop(s1);
+        // Drop after a failed stream still emits a FIN for sid 1.
+        loop {
+            let (cmd, sid, _) = read_frame_raw(&mut server).await;
+            if cmd == CMD_FIN && sid == 1 {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mux_shutdown_sends_fin_keeps_session_idle() {
+        let h = make_handler(false, false);
+        let sess1 = mk_sess(("1.2.3.4", 80));
+        let sess2 = mk_sess(("5.6.7.8", 443));
+        let (client, mut server) = duplex(65536);
+        let mut s1 = session::MuxSession::start(
+            "test".to_owned(),
+            Arc::clone(&h.pool),
+            Box::new(client),
+            &h.password_sha256,
+            &sess1,
+        )
+        .await
+        .unwrap();
+        drain_handshake(&mut server).await;
+        read_frame_raw(&mut server).await;
+        read_frame_raw(&mut server).await;
+
+        s1.write_all(b"payload").await.unwrap();
+        s1.flush().await.unwrap();
+        s1.shutdown().await.unwrap();
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_PSH, 1));
+        assert_eq!(data, b"payload");
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_FIN, 1));
+        assert!(data.is_empty());
+
+        // Remote FIN completes stream 1; the TLS session stays usable.
+        Handler::write_frame(&mut server, CMD_FIN, 1, &[]).await.unwrap();
+        let mut extra = [0u8; 4];
+        assert_eq!(s1.read(&mut extra).await.unwrap(), 0);
+        drop(s1);
+        let idle = h.pool.take_idle().expect("session should be idle");
+        let mut s2 = idle.open_stream(&sess2).await.unwrap();
+        let (cmd, sid, _) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_SYN, 2));
+        let (cmd, sid, _) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_PSH, 2));
+        Handler::write_frame(&mut server, CMD_PSH, 2, b"ok")
+            .await
+            .unwrap();
+        s2.read_exact(&mut extra[..2]).await.unwrap();
+        assert_eq!(&extra[..2], b"ok");
+    }
+
     // ---- docker integration tests ----
 
     #[cfg(docker_test)]
@@ -1381,6 +1613,9 @@ mod tests {
             udp: true,
             tls: Some(TransportLayer::Tls(tls)),
             transport: None,
+            idle_session_check_interval: None,
+            idle_session_timeout: None,
+            min_idle_session: None,
         };
         let handler = Arc::new(Handler::new(opts));
         handler

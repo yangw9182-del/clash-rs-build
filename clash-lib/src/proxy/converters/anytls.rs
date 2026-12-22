@@ -30,18 +30,9 @@ impl TryFrom<&OutboundAnytls> for Handler {
                 s.common_opts.server
             );
         }
-        if s.fingerprint.is_some() || s.client_fingerprint.is_some() {
+        if s.client_fingerprint.is_some() {
             warn!(
-                "anytls fingerprint fields are parsed but not applied yet for {}",
-                s.common_opts.name
-            );
-        }
-        if s.idle_session_check_interval.is_some()
-            || s.idle_session_timeout.is_some()
-            || s.min_idle_session.is_some()
-        {
-            warn!(
-                "anytls idle-session fields are parsed but not applied yet for {}",
+                "anytls client-fingerprint is parsed but not applied yet for {}",
                 s.common_opts.name
             );
         }
@@ -56,7 +47,7 @@ impl TryFrom<&OutboundAnytls> for Handler {
             password: s.password.clone(),
             udp: s.udp.unwrap_or_default(),
             tls: {
-                let client = TlsClient::new(
+                let client = TlsClient::new_with_fingerprint(
                     skip_cert_verify,
                     s.sni
                         .clone()
@@ -67,10 +58,14 @@ impl TryFrom<&OutboundAnytls> for Handler {
                     None,
                     s.tls_cert.as_deref(),
                     s.tls_key.as_deref(),
+                    s.fingerprint.clone(),
                 )?;
                 Some(TransportLayer::Tls(client))
             },
             transport: None,
+            idle_session_check_interval: s.idle_session_check_interval,
+            idle_session_timeout: s.idle_session_timeout,
+            min_idle_session: s.min_idle_session,
         }))
     }
 }

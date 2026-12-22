@@ -1,0 +1,906 @@
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio::{
+    io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf,
+        WriteHalf,
+    },
+    sync::mpsc,
+    task::JoinHandle,
+};
+use tracing::{debug, warn};
+
+use super::{
+    CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH,
+    CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYN, CMD_SYNACK,
+    CMD_UPDATE_PADDING_SCHEME, CMD_WASTE, CLIENT_PADDING_SCHEME_MD5,
+    CLIENT_SETTINGS_PREFIX, MAX_FRAME_PAYLOAD, decode_header, encode_header,
+    relay_buffer_size,
+};
+use crate::{
+    proxy::{AnyStream, ProxyStream},
+    session::Session,
+};
+
+/// Outgoing frame queue depth per session. Each slot holds one complete frame
+/// (at most ~16 KiB); write backpressure is applied once the writer task
+/// falls behind.
+const SESSION_QUEUE_CAP: usize = 64;
+/// Per-stream inbox depth (frames queued for the stream owner to read).
+const STREAM_QUEUE_CAP: usize = 16;
+
+const DEFAULT_IDLE_CHECK_INTERVAL_SECS: u64 = 30;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Per-stream terminal state shared between the reader task and the stream.
+struct StreamEnd {
+    error: Mutex<Option<String>>,
+    /// Set once the stream has been accounted as finished (remote FIN, local
+    /// drop, or session close) so `active_streams` is decremented exactly once.
+    finished: AtomicBool,
+}
+
+impl Default for StreamEnd {
+    fn default() -> Self {
+        Self {
+            error: Mutex::new(None),
+            finished: AtomicBool::new(false),
+        }
+    }
+}
+
+struct StreamEntry {
+    tx: mpsc::Sender<Bytes>,
+    end: Arc<StreamEnd>,
+}
+
+struct PendingSend {
+    fut: Pin<
+        Box<
+            dyn Future<Output = Result<(), mpsc::error::SendError<Bytes>>>
+                + Send
+                + Sync,
+        >,
+    >,
+    take: usize,
+    fin: bool,
+}
+
+/// One multiplexed AnyTLS session: a single TLS stream carrying frames for
+/// many logical streams.  The reader task demultiplexes PSH/FIN/control
+/// frames; the writer task serialises queued frames from all streams.
+pub(super) struct MuxSession {
+    name: String,
+    seq: u64,
+    tx: mpsc::Sender<Bytes>,
+    streams: Mutex<HashMap<u32, StreamEntry>>,
+    next_stream_id: AtomicU32,
+    closed: AtomicBool,
+    active_streams: AtomicUsize,
+    idle_since: Mutex<Option<Instant>>,
+    pool: Weak<SessionPool>,
+    reader_task: Mutex<Option<JoinHandle<()>>>,
+    writer_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl MuxSession {
+    /// Dial-side session establishment.  Sends the auth header, SETTINGS,
+    /// and the first stream's SYN + destination PSH in one write (matching
+    /// the single-record handshake the server expects), then starts the
+    /// reader/writer tasks.
+    pub(super) async fn start(
+        name: String,
+        pool: Arc<SessionPool>,
+        mut stream: AnyStream,
+        password_sha256: &[u8; 32],
+        sess: &Session,
+    ) -> io::Result<MuxStream> {
+        const ADDR_BUF_LEN: usize = 260;
+        let mut addr_buf = [0u8; ADDR_BUF_LEN];
+        let mut addr_slice = &mut addr_buf[..];
+        sess.destination.write_buf(&mut addr_slice);
+        let addr_len = ADDR_BUF_LEN - addr_slice.len();
+        let settings_len =
+            CLIENT_SETTINGS_PREFIX.len() + CLIENT_PADDING_SCHEME_MD5.len();
+        let mut handshake = BytesMut::with_capacity(
+            32 + 2 + (7 + settings_len) + 7 + (7 + addr_len),
+        );
+        handshake.put_slice(password_sha256);
+        handshake.put_u16(0);
+        handshake.put_slice(&encode_header(
+            CMD_SETTINGS,
+            0,
+            settings_len as u16,
+        ));
+        handshake.put_slice(CLIENT_SETTINGS_PREFIX.as_bytes());
+        handshake.put_slice(CLIENT_PADDING_SCHEME_MD5.as_bytes());
+        handshake.put_slice(&encode_header(CMD_SYN, 1, 0));
+        handshake.put_slice(&encode_header(CMD_PSH, 1, addr_len as u16));
+        handshake.put_slice(&addr_buf[..addr_len]);
+
+        stream.write_all(&handshake).await?;
+        stream.flush().await?;
+
+        let (reader, writer) = tokio::io::split(stream);
+        let seq = pool.next_seq();
+        let (tx, w_rx) = mpsc::channel::<Bytes>(SESSION_QUEUE_CAP);
+        let session = Arc::new(Self {
+            name,
+            seq,
+            tx,
+            streams: Mutex::new(HashMap::new()),
+            next_stream_id: AtomicU32::new(1),
+            closed: AtomicBool::new(false),
+            active_streams: AtomicUsize::new(1),
+            idle_since: Mutex::new(None),
+            pool: Arc::downgrade(&pool),
+            reader_task: Mutex::new(None),
+            writer_task: Mutex::new(None),
+        });
+
+        let (stx, srx) = mpsc::channel::<Bytes>(STREAM_QUEUE_CAP);
+        let end = Arc::new(StreamEnd::default());
+        lock(&session.streams).insert(
+            1,
+            StreamEntry {
+                tx: stx,
+                end: Arc::clone(&end),
+            },
+        );
+        pool.register(Arc::downgrade(&session));
+
+        let reader_session = Arc::clone(&session);
+        let reader_handle = tokio::spawn(async move {
+            reader_session.reader_loop(reader).await;
+        });
+        *lock(&session.reader_task) = Some(reader_handle);
+
+        let writer_session = Arc::clone(&session);
+        let writer_handle = tokio::spawn(async move {
+            writer_session.writer_loop(writer, w_rx).await;
+        });
+        *lock(&session.writer_task) = Some(writer_handle);
+
+        Ok(MuxStream::new(session, 1, srx, end))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn idle_since(&self) -> Option<Instant> {
+        *lock(&self.idle_since)
+    }
+
+    fn clear_idle(&self) {
+        *lock(&self.idle_since) = None;
+    }
+
+    fn touch_idle(&self) {
+        *lock(&self.idle_since) = Some(Instant::now());
+    }
+
+    /// Opens a new logical stream on an existing (idle) session.
+    pub(super) async fn open_stream(
+        self: &Arc<Self>,
+        sess: &Session,
+    ) -> io::Result<MuxStream> {
+        if self.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls session closed",
+            ));
+        }
+        let sid = self.next_stream_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut addr = BytesMut::new();
+        sess.destination.write_buf(&mut addr);
+        let mut frames = BytesMut::with_capacity(14 + addr.len());
+        frames.put_slice(&encode_header(CMD_SYN, sid, 0));
+        frames.put_slice(&encode_header(
+            CMD_PSH,
+            sid,
+            addr.len() as u16,
+        ));
+        frames.put_slice(&addr);
+
+        let (stx, srx) = mpsc::channel::<Bytes>(STREAM_QUEUE_CAP);
+        let end = Arc::new(StreamEnd::default());
+        {
+            let mut g = lock(&self.streams);
+            if self.is_closed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "anytls session closed",
+                ));
+            }
+            g.insert(
+                sid,
+                StreamEntry {
+                    tx: stx,
+                    end: Arc::clone(&end),
+                },
+            );
+        }
+        self.active_streams.fetch_add(1, Ordering::AcqRel);
+        self.clear_idle();
+
+        if self.tx.send(frames.freeze()).await.is_err() {
+            let _ = lock(&self.streams).remove(&sid);
+            if !end.finished.swap(true, Ordering::AcqRel) {
+                self.stream_finished();
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls session closed",
+            ));
+        }
+        Ok(MuxStream::new(Arc::clone(self), sid, srx, end))
+    }
+
+    fn stream_finished(self: &Arc<Self>) {
+        let prev = self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1
+            && !self.is_closed()
+            && let Some(pool) = self.pool.upgrade()
+        {
+            pool.mark_idle(Arc::clone(self));
+        }
+    }
+
+    /// Remote FIN (or stream reset): drop the stream's inbox sender so the
+    /// owning MuxStream sees EOF / error, and release its active slot.
+    fn finish_remote(self: &Arc<Self>, sid: u32) {
+        let entry = lock(&self.streams).remove(&sid);
+        if let Some(e) = entry
+            && !e.end.finished.swap(true, Ordering::AcqRel)
+        {
+            self.stream_finished();
+        }
+    }
+
+    fn fail_stream(self: &Arc<Self>, sid: u32, msg: String) {
+        let entry = lock(&self.streams).remove(&sid);
+        if let Some(e) = entry
+            && !e.end.finished.swap(true, Ordering::AcqRel)
+        {
+            *lock(&e.end.error) = Some(msg);
+            self.stream_finished();
+        }
+    }
+
+    /// Local drop: the stream will never read again, so remove its entry right
+    /// away (later remote frames for this sid are ignored) and optionally
+    /// notify the peer with FIN.
+    fn drop_local(
+        self: &Arc<Self>,
+        sid: u32,
+        end: &Arc<StreamEnd>,
+        send_fin: bool,
+    ) {
+        let existed = lock(&self.streams).remove(&sid).is_some();
+        if existed && !end.finished.swap(true, Ordering::AcqRel) {
+            self.stream_finished();
+        }
+        if send_fin {
+            self.enqueue_fin(sid);
+        }
+    }
+
+    fn enqueue_fin(&self, sid: u32) {
+        if self.is_closed() {
+            return;
+        }
+        let frame = Bytes::copy_from_slice(&encode_header(CMD_FIN, sid, 0));
+        match self.tx.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let tx = self.tx.clone();
+                    handle.spawn(async move {
+                        let _ = tx.send(frame).await;
+                    });
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// Close the session: wake all streams with an optional error, abort both
+    /// tasks, and remove the session from the pool.
+    fn close(&self, err: Option<&str>) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        {
+            let mut g = lock(&self.streams);
+            for e in g.drain().map(|(_, e)| e) {
+                if let Some(msg) = err {
+                    *lock(&e.end.error) = Some(msg.to_owned());
+                }
+                let _ = e.end.finished.swap(true, Ordering::AcqRel);
+            }
+        }
+        self.active_streams.store(0, Ordering::Release);
+        if let Some(h) = lock(&self.writer_task).take() {
+            h.abort();
+        }
+        if let Some(h) = lock(&self.reader_task).take() {
+            h.abort();
+        }
+        if let Some(pool) = self.pool.upgrade() {
+            pool.remove(self.seq);
+        }
+    }
+
+    async fn reader_loop(self: Arc<Self>, mut reader: ReadHalf<AnyStream>) {
+        loop {
+            let mut hdr = [0u8; 7];
+            if let Err(err) = reader.read_exact(&mut hdr).await {
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    self.close(None);
+                } else {
+                    self.close(Some(&format!("anytls session read: {err}")));
+                }
+                break;
+            }
+            let (cmd, sid, len) = decode_header(&hdr);
+            let payload = if len == 0 {
+                Bytes::new()
+            } else {
+                let mut buf = vec![0u8; len as usize];
+                if let Err(err) = reader.read_exact(&mut buf[..]).await {
+                    if err.kind() == io::ErrorKind::UnexpectedEof {
+                        self.close(None);
+                    } else {
+                        self.close(Some(&format!(
+                            "anytls session read: {err}"
+                        )));
+                    }
+                    break;
+                }
+                Bytes::from(buf)
+            };
+            match cmd {
+                CMD_PSH => {
+                    let tx = lock(&self.streams).get(&sid).map(|e| e.tx.clone());
+                    if let Some(tx) = tx {
+                        let _ = tx.send(payload).await;
+                    }
+                }
+                CMD_FIN => {
+                    self.finish_remote(sid);
+                }
+                CMD_ALERT => {
+                    let msg = String::from_utf8_lossy(&payload);
+                    warn!("anytls {} alert: {}", self.name, msg);
+                    self.close(Some(&format!("anytls alert: {msg}")));
+                    break;
+                }
+                CMD_SYNACK => {
+                    if !payload.is_empty() {
+                        let msg = String::from_utf8_lossy(&payload).into_owned();
+                        debug!(
+                            "anytls {} synack error sid {}: {}",
+                            self.name, sid, msg
+                        );
+                        self.fail_stream(
+                            sid,
+                            format!("anytls synack: {msg}"),
+                        );
+                    }
+                }
+                CMD_SERVER_SETTINGS => {
+                    let s = String::from_utf8_lossy(&payload);
+                    debug!(
+                        "anytls {} server settings: {}",
+                        self.name,
+                        s.replace('\n', " ")
+                    );
+                }
+                CMD_SETTINGS => {
+                    debug!(
+                        "anytls {} server sent settings ({} bytes)",
+                        self.name,
+                        payload.len()
+                    );
+                }
+                CMD_UPDATE_PADDING_SCHEME => {
+                    debug!(
+                        "anytls {} update padding scheme ({} bytes ignored)",
+                        self.name,
+                        payload.len()
+                    );
+                }
+                CMD_HEART_REQUEST => {
+                    let frame = Bytes::copy_from_slice(&encode_header(
+                        CMD_HEART_RESPONSE,
+                        sid,
+                        0,
+                    ));
+                    let _ = self.tx.send(frame).await;
+                }
+                CMD_WASTE => {}
+                _ => {
+                    debug!(
+                        "anytls {} ignore cmd {} sid {} len {}",
+                        self.name,
+                        cmd,
+                        sid,
+                        payload.len()
+                    );
+                }
+            }
+        }
+    }
+
+    async fn writer_loop(
+        self: Arc<Self>,
+        mut writer: WriteHalf<AnyStream>,
+        mut rx: mpsc::Receiver<Bytes>,
+    ) {
+        while let Some(frame) = rx.recv().await {
+            if let Err(err) = writer.write_all(&frame).await {
+                self.close(Some(&format!("anytls session write: {err}")));
+                break;
+            }
+            if let Err(err) = writer.flush().await {
+                self.close(Some(&format!("anytls session flush: {err}")));
+                break;
+            }
+        }
+    }
+}
+
+/// A single logical stream multiplexed on a [`MuxSession`].
+pub(super) struct MuxStream {
+    session: Arc<MuxSession>,
+    sid: u32,
+    rx: mpsc::Receiver<Bytes>,
+    end: Arc<StreamEnd>,
+    pending: Option<PendingSend>,
+    leftover: Bytes,
+    fin_sent: bool,
+    shutdown_done: bool,
+}
+
+impl MuxStream {
+    fn new(
+        session: Arc<MuxSession>,
+        sid: u32,
+        rx: mpsc::Receiver<Bytes>,
+        end: Arc<StreamEnd>,
+    ) -> Self {
+        Self {
+            session,
+            sid,
+            rx,
+            end,
+            pending: None,
+            leftover: Bytes::new(),
+            fin_sent: false,
+            shutdown_done: false,
+        }
+    }
+
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(p) = self.pending.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match p.fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                self.pending = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_)) => {
+                self.pending = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "anytls session closed",
+                )))
+            }
+        }
+    }
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let start = buf.filled().len();
+        loop {
+            if !this.leftover.is_empty() {
+                let n = buf.remaining().min(this.leftover.len());
+                buf.put_slice(&this.leftover[..n]);
+                this.leftover.advance(n);
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            match this.rx.poll_recv(cx) {
+                Poll::Pending => {
+                    return if buf.filled().len() > start {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    };
+                }
+                Poll::Ready(Some(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    this.leftover = bytes;
+                }
+                Poll::Ready(None) => {
+                    if buf.filled().len() > start {
+                        return Poll::Ready(Ok(()));
+                    }
+                    if let Some(err) = lock(&this.end.error).take() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            err,
+                        )));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        if this.fin_sent || this.shutdown_done {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls stream is shut down",
+            )));
+        }
+        if let Some(p) = this.pending.as_ref() {
+            let take = p.take;
+            match this.poll_pending(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => return Poll::Ready(Ok(take)),
+            }
+        }
+        let max_payload = relay_buffer_size().clamp(1, MAX_FRAME_PAYLOAD);
+        let take = buf.len().min(max_payload);
+        let mut frame = BytesMut::with_capacity(7 + take);
+        frame.put_slice(&encode_header(CMD_PSH, this.sid, take as u16));
+        frame.put_slice(&buf[..take]);
+        let mut frame = Some(frame.freeze());
+        let tx = this.session.tx.clone();
+        let mut closed = false;
+        {
+            match tx.try_reserve() {
+                Ok(permit) => {
+                    permit.send(frame.take().unwrap());
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Closed(())) => closed = true,
+            }
+        }
+        if frame.is_none() {
+            return Poll::Ready(Ok(take));
+        }
+        if closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls session closed",
+            )));
+        }
+        let frame = frame.unwrap();
+        let fut = Box::pin(async move { tx.send(frame).await.map(|_| ()) });
+        this.pending = Some(PendingSend {
+            fut,
+            take,
+            fin: false,
+        });
+        match this.poll_pending(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(p) = this.pending.as_ref() {
+            let fin = p.fin;
+            match this.poll_pending(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {
+                    if fin {
+                        this.shutdown_done = true;
+                    }
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(p) = this.pending.as_ref() {
+            let fin = p.fin;
+            match this.poll_pending(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {}
+            }
+            if fin {
+                this.shutdown_done = true;
+                return Poll::Ready(Ok(()));
+            }
+        }
+        if this.fin_sent {
+            this.shutdown_done = true;
+            return Poll::Ready(Ok(()));
+        }
+        // Send FIN, keep the TLS session and this stream's read half open so
+        // late remote data can still be delivered until the peer's FIN/EOF.
+        let mut frame = Some(Bytes::copy_from_slice(&encode_header(
+            CMD_FIN, this.sid, 0,
+        )));
+        let tx = this.session.tx.clone();
+        let mut closed = false;
+        {
+            match tx.try_reserve() {
+                Ok(permit) => {
+                    permit.send(frame.take().unwrap());
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Closed(())) => closed = true,
+            }
+        }
+        if frame.is_none() {
+            this.fin_sent = true;
+            this.shutdown_done = true;
+            return Poll::Ready(Ok(()));
+        }
+        if closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls session closed",
+            )));
+        }
+        let frame = frame.unwrap();
+        let fut = Box::pin(async move { tx.send(frame).await.map(|_| ()) });
+        this.pending = Some(PendingSend {
+            fut,
+            take: 0,
+            fin: true,
+        });
+        this.fin_sent = true;
+        match this.poll_pending(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {
+                this.shutdown_done = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl Drop for MuxStream {
+    fn drop(&mut self) {
+        self.session.drop_local(
+            self.sid,
+            &self.end,
+            !self.fin_sent,
+        );
+    }
+}
+
+impl ProxyStream for MuxStream {}
+
+struct PoolInner {
+    /// Idle sessions sorted by descending sequence number (newest first).
+    idle: Vec<Arc<MuxSession>>,
+    sessions: Vec<Weak<MuxSession>>,
+    next_seq: u64,
+}
+
+/// Idle-session pool per AnyTLS handler.  Reuses the newest healthy idle
+/// session when opening a stream; otherwise the caller dials a new session.
+pub(super) struct SessionPool {
+    inner: Mutex<PoolInner>,
+    idle_timeout: Duration,
+    min_idle: usize,
+    check_interval: Duration,
+}
+
+fn effective_secs(v: Option<u64>, default: u64) -> u64 {
+    match v {
+        Some(v) if v > 5 => v,
+        _ => default,
+    }
+}
+
+impl SessionPool {
+    pub(super) fn new(
+        check_interval: Option<u64>,
+        idle_timeout: Option<u64>,
+        min_idle: Option<u64>,
+    ) -> Arc<Self> {
+        let check = Duration::from_secs(effective_secs(
+            check_interval,
+            DEFAULT_IDLE_CHECK_INTERVAL_SECS,
+        ));
+        let timeout = Duration::from_secs(effective_secs(
+            idle_timeout,
+            DEFAULT_IDLE_TIMEOUT_SECS,
+        ));
+        let pool = Arc::new(Self {
+            inner: Mutex::new(PoolInner {
+                idle: Vec::new(),
+                sessions: Vec::new(),
+                next_seq: 0,
+            }),
+            idle_timeout: timeout,
+            min_idle: min_idle.unwrap_or(0) as usize,
+            check_interval: check,
+        });
+        Self::spawn_cleanup(Arc::clone(&pool));
+        pool
+    }
+
+    fn spawn_cleanup(pool: Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(&pool);
+        let interval = pool.check_interval;
+        drop(pool);
+        handle.spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(pool) = weak.upgrade() else {
+                    break;
+                };
+                pool.cleanup();
+            }
+        });
+    }
+
+    fn next_seq(&self) -> u64 {
+        let mut g = lock(&self.inner);
+        g.next_seq += 1;
+        g.next_seq
+    }
+
+    fn register(&self, weak: Weak<MuxSession>) {
+        let mut g = lock(&self.inner);
+        g.sessions.retain(|w| w.upgrade().is_some());
+        g.sessions.push(weak);
+    }
+
+    fn remove(&self, seq: u64) {
+        let mut g = lock(&self.inner);
+        g.idle.retain(|s| s.seq != seq);
+        g.sessions.retain(|w| match w.upgrade() {
+            Some(s) => s.seq != seq,
+            None => false,
+        });
+    }
+
+    /// Picks the newest non-closed idle session, or None.
+    pub(super) fn take_idle(&self) -> Option<Arc<MuxSession>> {
+        let mut g = lock(&self.inner);
+        while !g.idle.is_empty() {
+            let s = g.idle.remove(0);
+            if !s.is_closed() {
+                s.clear_idle();
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn mark_idle(&self, session: Arc<MuxSession>) {
+        if session.is_closed() {
+            return;
+        }
+        let mut g = lock(&self.inner);
+        session.touch_idle();
+        if g.idle.iter().any(|s| s.seq == session.seq) {
+            return;
+        }
+        g.idle.push(session);
+        g.idle.sort_by_key(|s| std::cmp::Reverse(s.seq));
+    }
+
+    fn cleanup(&self) {
+        let mut to_close = Vec::new();
+        {
+            let mut g = lock(&self.inner);
+            let now = Instant::now();
+            let total = g.idle.len();
+            let mut kept = Vec::with_capacity(total);
+            for (i, session) in g.idle.drain(..).enumerate() {
+                let expired = session
+                    .idle_since()
+                    .map(|t| now.duration_since(t) > self.idle_timeout)
+                    .unwrap_or(false);
+                // The first `min_idle` newest sessions are always kept and
+                // have their idle timer refreshed.
+                let protected = total - i <= self.min_idle;
+                if session.is_closed() || (expired && !protected) {
+                    to_close.push(session);
+                } else {
+                    if expired {
+                        session.touch_idle();
+                    }
+                    kept.push(session);
+                }
+            }
+            g.idle = kept;
+            g.sessions.retain(|w| w.upgrade().is_some());
+        }
+        for s in to_close {
+            s.close(Some("anytls idle session timeout"));
+        }
+    }
+}
+
+impl Drop for SessionPool {
+    fn drop(&mut self) {
+        let (idle, sessions) = {
+            let mut g = lock(&self.inner);
+            (
+                std::mem::take(&mut g.idle),
+                std::mem::take(&mut g.sessions),
+            )
+        };
+        for s in idle {
+            s.close(None);
+        }
+        for w in sessions {
+            if let Some(s) = w.upgrade() {
+                s.close(None);
+            }
+        }
+    }
+}

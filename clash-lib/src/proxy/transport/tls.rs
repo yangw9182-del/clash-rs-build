@@ -74,10 +74,35 @@ impl Client {
         tls_cert: Option<&str>,
         tls_key: Option<&str>,
     ) -> io::Result<Self> {
+        Self::new_with_fingerprint(
+            skip_cert_verify,
+            sni,
+            alpn,
+            expected_alpn,
+            tls_cert,
+            tls_key,
+            None,
+        )
+    }
+
+    /// Like [`Client::new`], but optionally pins the server leaf certificate
+    /// to its lowercase hex SHA-256 digest.  A matching pin is trusted without
+    /// building a webpki chain or checking the hostname.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_fingerprint(
+        skip_cert_verify: bool,
+        sni: String,
+        alpn: Option<Vec<String>>,
+        expected_alpn: Option<String>,
+        tls_cert: Option<&str>,
+        tls_key: Option<&str>,
+        fingerprint: Option<String>,
+    ) -> io::Result<Self> {
         let server_name =
             rustls::pki_types::ServerName::try_from(sni)
                 .map_err(map_io_error)?;
-        let verifier = Arc::new(DefaultTlsVerifier::new(None, skip_cert_verify));
+        let verifier =
+            Arc::new(DefaultTlsVerifier::new(fingerprint, skip_cert_verify));
         let mut tls_config = build_tls_client_config(verifier, tls_cert, tls_key)?;
 
         tls_config.alpn_protocols = alpn

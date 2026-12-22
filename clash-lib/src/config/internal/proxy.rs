@@ -298,16 +298,16 @@ pub struct OutboundAnytls {
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
     pub skip_cert_verify: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// SHA-256 hex digest of the server leaf certificate (cert pin).
     pub fingerprint: Option<String>,
     /// Parsed for config compatibility; currently not applied by the runtime.
     pub client_fingerprint: Option<String>,
     pub udp: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Idle-session pool tuning (seconds), applied by the AnyTLS handler.
     pub idle_session_check_interval: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Idle-session pool tuning (seconds), applied by the AnyTLS handler.
     pub idle_session_timeout: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Minimum idle sessions kept alive per AnyTLS handler.
     pub min_idle_session: Option<u64>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.
