@@ -4,6 +4,7 @@ use std::{
     io,
     mem::MaybeUninit,
     pin::Pin,
+    sync::{Mutex, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -75,6 +76,99 @@ impl From<std::io::Error> for CopyBidirectionalError {
     }
 }
 
+/// Free-list caps for the copy-buffer pool.  Short connections on the router
+/// each allocate two buffers (one per direction) for a single request/response
+/// round-trip; recycling them avoids an allocator call and a memset of
+/// `tcp-buffer-size` bytes on every new connection.
+///
+/// `MAX_PER_SIZE` bounds live retention for a single buffer size (128 x 32 KiB
+/// = 4 MiB, but only after a burst of >64 concurrent flows), `MAX_BYTES` is the
+/// global retention budget, and buffers larger than `MAX_POOLED_BYTES` (e.g.
+/// the 64 KiB default in tests) are never pooled so memory stays modest.
+const COPY_BUF_POOL_MAX_PER_SIZE: usize = 128;
+const COPY_BUF_POOL_MAX_BYTES: usize = 4 * 1024 * 1024;
+const COPY_BUF_POOL_MAX_POOLED_BYTES: usize = 64 * 1024;
+
+static COPY_BUF_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+
+/// Exclusive lease of a zero-initialised copy buffer.  Returned to
+/// [`COPY_BUF_POOL`] on drop.
+#[derive(Debug)]
+struct BufferLease {
+    buf: Option<Vec<u8>>,
+}
+
+impl BufferLease {
+    fn acquire(size: usize) -> Result<Self, std::io::Error> {
+        if size > 0
+            && size <= COPY_BUF_POOL_MAX_POOLED_BYTES
+            && let Some(pool) = COPY_BUF_POOL.get()
+            && let Ok(mut pool) = pool.lock()
+        {
+            // Prefer an exact-size buffer, otherwise reuse a larger one (it
+            // is truncated below; all bytes of the returned prefix were
+            // already zero-initialised when the buffer was created).
+            let mut exact = None;
+            let mut larger: Option<(usize, usize)> = None;
+            for (i, buf) in pool.iter().enumerate() {
+                if buf.len() == size {
+                    exact = Some(i);
+                    break;
+                }
+                if buf.len() > size {
+                    match larger {
+                        Some((_, best_len)) if buf.len() >= best_len => {}
+                        _ => larger = Some((i, buf.len())),
+                    }
+                }
+            }
+            if let Some(i) = exact.or(larger.map(|(i, _)| i)) {
+                let mut buf = pool.swap_remove(i);
+                buf.truncate(size);
+                return Ok(Self { buf: Some(buf) });
+            }
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve(size)
+            .map_err(|e| std::io::Error::other(format!("new buffer failed: {e}")))?;
+        buf.resize(size, 0);
+        Ok(Self { buf: Some(buf) })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.as_mut().expect("buffer lease already released")
+    }
+}
+
+impl Drop for BufferLease {
+    fn drop(&mut self) {
+        let Some(buf) = self.buf.take() else {
+            return;
+        };
+        let len = buf.len();
+        if len == 0 || len > COPY_BUF_POOL_MAX_POOLED_BYTES {
+            return;
+        }
+        if let Some(pool) = COPY_BUF_POOL.get()
+            && let Ok(mut pool) = pool.lock()
+        {
+            let mut exact_count = 0usize;
+            let mut total_bytes = 0usize;
+            for b in pool.iter() {
+                total_bytes += b.len();
+                if b.len() == len {
+                    exact_count += 1;
+                }
+            }
+            if exact_count < COPY_BUF_POOL_MAX_PER_SIZE
+                && total_bytes + len <= COPY_BUF_POOL_MAX_BYTES
+            {
+                pool.push(buf);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CopyBuffer {
     read_done: bool,
@@ -82,7 +176,7 @@ pub struct CopyBuffer {
     pos: usize,
     cap: usize,
     amt: u64,
-    buf: Box<[u8]>,
+    lease: BufferLease,
     /// Bytes transferred since the last cooperative yield. See
     /// [`YIELD_EVERY_BYTES`] for rationale.
     bytes_since_yield: u64,
@@ -97,29 +191,27 @@ impl Default for CopyBuffer {
 impl CopyBuffer {
     #[allow(unused)]
     pub fn new() -> Self {
+        let lease = BufferLease::acquire(2 * 1024)
+            .expect("2 KiB copy buffer must always be allocatable");
         Self {
             read_done: false,
             need_flush: false,
             pos: 0,
             cap: 0,
             amt: 0,
-            buf: vec![0; 2 * 1024].into_boxed_slice(),
+            lease,
             bytes_since_yield: 0,
         }
     }
 
     pub fn new_with_capacity(size: usize) -> Result<Self, std::io::Error> {
-        let mut buf = Vec::new();
-        buf.try_reserve(size)
-            .map_err(|e| std::io::Error::other(format!("new buffer failed: {e}")))?;
-        buf.resize(size, 0);
         Ok(Self {
             read_done: false,
             need_flush: false,
             pos: 0,
             cap: 0,
             amt: 0,
-            buf: buf.into_boxed_slice(),
+            lease: BufferLease::acquire(size)?,
             bytes_since_yield: 0,
         })
     }
@@ -145,7 +237,7 @@ impl CopyBuffer {
             // continue.
             if self.pos == self.cap && !self.read_done {
                 let me = &mut *self;
-                let mut buf = ReadBuf::new(&mut me.buf);
+                let mut buf = ReadBuf::new(me.lease.as_mut_slice());
 
                 match reader.as_mut().poll_read(cx, &mut buf) {
                     Poll::Ready(Ok(_)) => (),
@@ -189,7 +281,7 @@ impl CopyBuffer {
                 let i = ready!(
                     writer
                         .as_mut()
-                        .poll_write(cx, &me.buf[me.pos..me.cap])
+                        .poll_write(cx, &me.lease.as_mut_slice()[me.pos..me.cap])
                 )?;
                 if i == 0 {
                     return Poll::Ready(Err(io::Error::new(
@@ -663,5 +755,22 @@ mod tests {
         assert_eq!(a_to_b, data.len() as u64);
         assert_eq!(b_to_a, 0);
         assert_eq!(received, data);
+    }
+
+    #[test]
+    fn test_copy_buffer_pool_reuses_buffer() {
+        let mut b1 = CopyBuffer::new_with_capacity(4096).unwrap();
+        let p1 = b1.lease.as_mut_slice().as_ptr();
+        assert_eq!(b1.lease.as_mut_slice().len(), 4096);
+        drop(b1);
+        // Same size must come back from the pool at the same address.
+        let mut b2 = CopyBuffer::new_with_capacity(4096).unwrap();
+        assert_eq!(b2.lease.as_mut_slice().len(), 4096);
+        assert_eq!(b2.lease.as_mut_slice().as_ptr(), p1);
+        drop(b2);
+        // A smaller request can reuse the larger pooled buffer.
+        let mut b3 = CopyBuffer::new_with_capacity(1024).unwrap();
+        assert_eq!(b3.lease.as_mut_slice().len(), 1024);
+        b3.lease.as_mut_slice().fill(7);
     }
 }

@@ -150,6 +150,11 @@ pub struct ProxyManager {
     /// a dead node must not hold a healthcheck slot for 5s while 21 others
     /// queue behind it.
     hc_timeout: Duration,
+    /// Optional override for the probe URL used by automatic health checks.
+    /// Comes from `CLASH_RS_HEALTHCHECK_URL` (e.g. `http://cp.cloudflare.com/generate_204`
+    /// to skip the inner TLS handshake).  Only applies when `force == false`;
+    /// manual tests use the URL supplied by the caller.
+    hc_url_override: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -196,6 +201,17 @@ impl ProxyManager {
             .and_then(|s| s.parse().ok())
             .filter(|v: &u64| *v >= 100)
             .unwrap_or(3000);
+        // Optional process-wide probe URL override for automatic health
+        // checks / url-test rounds.  Both http:// and https:// are accepted
+        // (the scheme decides whether the inner probe runs plain HTTP or
+        // HTTPS), so the router can switch between the two without editing the
+        // config yaml; manual API latency tests keep their explicit URL.
+        let hc_url_override = std::env::var("CLASH_RS_HEALTHCHECK_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| {
+                s.starts_with("http://") || s.starts_with("https://")
+            });
         Self {
             unified_delay: Arc::new(AtomicBool::new(unified_delay)),
             dns_resolver,
@@ -206,6 +222,7 @@ impl ProxyManager {
             backoff_rounds,
             check_semaphore: Arc::new(Semaphore::new(concurrency)),
             hc_timeout: Duration::from_millis(hc_timeout_ms),
+            hc_url_override,
         }
     }
 
@@ -286,6 +303,12 @@ impl ProxyManager {
                 entry.last_test_round = round;
             }
         }
+
+        let url = if !force {
+            self.hc_url_override.as_deref().unwrap_or(url)
+        } else {
+            url
+        };
 
         let mut futs = vec![];
         // Limit concurrency to avoid burst resource consumption on low-RAM
