@@ -20,7 +20,7 @@ use crate::{
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
-use futures::{FutureExt, TryFutureExt};
+use futures::FutureExt;
 use hickory_proto::{op, rr};
 use rand::seq::IndexedRandom;
 use std::{
@@ -252,6 +252,80 @@ impl EnhancedResolver {
                 None
             };
 
+        // Nameserver policy: normalize keys the same way DNS queries are
+        // normalized (lowercase, no trailing dot) and skip entries that failed
+        // to produce any usable client so a bad entry cannot shadow `main`.
+        let policy = if !cfg.nameserver_policy.is_empty() {
+            let mut p = trie::StringTrie::new();
+            let mut inserted_any = false;
+            for (domain, ns) in &cfg.nameserver_policy {
+                let clients = make_clients(
+                    ns.to_owned(),
+                    Some(default_resolver.clone()),
+                    outbounds.clone(),
+                    edns_client_subnet.clone(),
+                    cfg.fw_mark,
+                    rule_dispatch.clone(),
+                )
+                .await;
+                if clients.is_empty() {
+                    warn!(
+                        domain = %domain,
+                        "nameserver-policy entry has no usable DNS clients, skipping"
+                    );
+                    continue;
+                }
+                let key = domain.trim_end_matches('.').to_ascii_lowercase();
+                p.insert(key.as_str(), Arc::new(clients));
+                inserted_any = true;
+            }
+            if inserted_any {
+                Some(p)
+            } else {
+                warn!("no usable nameserver-policy entries; using main nameservers");
+                None
+            }
+        } else {
+            None
+        };
+
+        let fake_dns = match cfg.enhance_mode {
+            DNSMode::FakeIp => {
+                let store: Box<dyn fakeip::Store> = if cfg.store_fake_ip {
+                    Box::new(FileStore::new(store))
+                } else {
+                    Box::new(InMemStore::new(1000))
+                };
+                match fakeip::FakeDns::new(fakeip::Opts {
+                    ipnet: cfg.fake_ip_range,
+                    skipped_hostnames: fake_ip_filter.clone(),
+                    store,
+                }) {
+                    Ok(fd) => Some(Arc::new(RwLock::new(fd))),
+                    Err(err) => {
+                        error!(
+                            err = ?err,
+                            range = %cfg.fake_ip_range,
+                            "invalid fake-ip-range, disabling fake-ip"
+                        );
+                        None
+                    }
+                }
+            }
+            DNSMode::RedirHost => {
+                warn!(
+                    "dns redir-host is not supported and will not do anything"
+                );
+                None
+            }
+            _ => None,
+        };
+        let fake_ip_pool = fake_dns
+            .as_ref()
+            .and_then(|_| fakeip::pool_bounds(cfg.fake_ip_range));
+        let fake_ip_range_reserved = fake_dns.is_some()
+            && fakeip::is_reserved_pool(cfg.fake_ip_range);
+
         Self {
             ipv6: AtomicBool::new(cfg.ipv6),
             main: make_clients(
@@ -312,58 +386,11 @@ impl EnhancedResolver {
                 None
             },
             lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(1024))),
-            policy: if !cfg.nameserver_policy.is_empty() {
-                let mut p = trie::StringTrie::new();
-                for (domain, ns) in &cfg.nameserver_policy {
-                    p.insert(
-                        domain.as_str(),
-                        Arc::new(
-                            make_clients(
-                                ns.to_owned(),
-                                Some(default_resolver.clone()),
-                                outbounds.clone(),
-                                edns_client_subnet.clone(),
-                                cfg.fw_mark,
-                                rule_dispatch.clone(),
-                            )
-                            .await,
-                        ),
-                    );
-                }
-                Some(p)
-            } else {
-                None
-            },
-            fake_dns: match cfg.enhance_mode {
-                DNSMode::FakeIp => Some(Arc::new(RwLock::new(
-                    fakeip::FakeDns::new(fakeip::Opts {
-                        ipnet: cfg.fake_ip_range,
-                        skipped_hostnames: fake_ip_filter.clone(),
-                        store: if cfg.store_fake_ip {
-                            Box::new(FileStore::new(store))
-                        } else {
-                            Box::new(InMemStore::new(1000))
-                        },
-                    })
-                    .unwrap(),
-                ))),
-                DNSMode::RedirHost => {
-                    warn!(
-                        "dns redir-host is not supported and will not do anything"
-                    );
-                    None
-                }
-                _ => None,
-            },
-
+            policy,
+            fake_dns,
             fake_ip_filter,
-            fake_ip_pool: if matches!(cfg.enhance_mode, DNSMode::FakeIp) {
-                fakeip::pool_bounds(cfg.fake_ip_range)
-            } else {
-                None
-            },
-            fake_ip_range_reserved: matches!(cfg.enhance_mode, DNSMode::FakeIp)
-                && fakeip::is_reserved_pool(cfg.fake_ip_range),
+            fake_ip_pool,
+            fake_ip_range_reserved,
 
             proxy_resolver,
             proxy_server_domains: proxy_server_domains_trie,
@@ -396,14 +423,29 @@ impl EnhancedResolver {
         for c in clients {
             queries.push(
                 async move {
-                    c.exchange(message)
-                        .inspect_err(|x| {
+                    let msg = c.exchange(message).await.map_err(|x| {
+                        error!(
+                            client = c.id(),
+                            err = ?x,
+                            "resolve error");
+                        x
+                    })?;
+                    // Only NOERROR and NXDOMAIN are success responses from an
+                    // upstream's point of view.  SERVFAIL/REFUSED/FORMERR must
+                    // not win `select_ok` and cancel a healthy sibling, so turn
+                    // them into errors and let the next client answer.
+                    match msg.metadata.response_code {
+                        op::ResponseCode::NoError | op::ResponseCode::NXDomain => {
+                            Ok(msg)
+                        }
+                        code => {
                             error!(
                                 client = c.id(),
-                                err = ?x,
+                                code = ?code,
                                 "resolve error");
-                        })
-                        .await
+                            Err(anyhow!("DNS upstream error: {:?}", code))
+                        }
+                    }
                 }
                 .boxed(),
             )
@@ -442,10 +484,9 @@ impl EnhancedResolver {
         m.metadata.recursion_desired = true;
 
         let result = self.exchange(&m).await?;
-        // Only NOERROR and NXDOMAIN are authoritative negative answers.  An
-        // upstream SERVFAIL/REFUSED (which `batch_exchange` may return as the
-        // first Ok response) must surface as an error so the client gets
-        // SERVFAIL and retries, instead of being cached as NXDOMAIN.
+        // Only NOERROR and NXDOMAIN are valid answers.  `batch_exchange` already
+        // treats other response codes as upstream failures, but a direct caller
+        // could still hit this path; keep the check as a guard.
         match result.metadata.response_code {
             op::ResponseCode::NoError | op::ResponseCode::NXDomain => {
                 Ok(EnhancedResolver::ip_list_of_message(&result))
@@ -474,6 +515,12 @@ impl EnhancedResolver {
                     "cache hit for DNS query, returning cached response",
                 );
                 let mut reply = build_dns_response_message(message, true, false);
+                reply.metadata.response_code = cached.metadata.response_code;
+                reply.metadata.authoritative = cached.metadata.authoritative;
+                reply.metadata.truncation = cached.metadata.truncation;
+                reply.metadata.recursion_available =
+                    cached.metadata.recursion_available;
+                reply.metadata.authentic_data = cached.metadata.authentic_data;
                 reply.add_answers(cached.answers.iter().cloned());
                 return Ok(reply);
             }
@@ -523,9 +570,9 @@ impl EnhancedResolver {
             && let Some(lru_lock) = &self.lru_cache
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
-            && !matches!(
+            && matches!(
                 msg.metadata.response_code,
-                op::ResponseCode::NXDomain | op::ResponseCode::ServFail
+                op::ResponseCode::NoError | op::ResponseCode::NXDomain
             )
             && {
                 let ips = EnhancedResolver::ip_list_of_message(msg);
@@ -561,7 +608,10 @@ impl EnhancedResolver {
         if let Some(policy) = &self.policy
             && let Some(domain) = EnhancedResolver::domain_name_of_message(m)
         {
-            return policy.search(&domain).map(|n| n.get_data().unwrap());
+            return policy
+                .search(&domain)
+                .map(|n| n.get_data().unwrap())
+                .filter(|v| !v.is_empty());
         }
         None
     }
@@ -650,9 +700,15 @@ impl EnhancedResolver {
     }
 
     fn domain_name_of_message(m: &op::Message) -> Option<String> {
-        m.queries
-            .first()
-            .map(|x| x.name().to_ascii().trim_end_matches('.').to_owned())
+        // DNS names are case-insensitive (0x20 randomisation).  Lowercase so
+        // policy tries and domain filters built from lowercase patterns never
+        // miss a mixed-case query.
+        m.queries.first().map(|x| {
+            x.name()
+                .to_ascii()
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
     }
 
     pub(crate) fn ip_list_of_message(m: &op::Message) -> Vec<net::IpAddr> {
@@ -703,6 +759,12 @@ impl ClashResolver for EnhancedResolver {
                 let r = futures::future::select_ok(futs).await?;
                 if r.0.is_some() {
                     return Ok(r.0);
+                }
+                // The successful future may have returned `Ok(None)` with no
+                // siblings left (the other family errored).  `select_all` panics
+                // on an empty iterator.
+                if r.1.is_empty() {
+                    return Ok(None);
                 }
                 let r = futures::future::select_all(r.1).await;
                 r.0
@@ -924,6 +986,13 @@ impl ClashResolver for EnhancedResolver {
             .as_ref()
             .map(|f| f.hits())
             .unwrap_or_default()
+    }
+
+    fn fake_ip_filter_exotic_matches(&self) -> u64 {
+        self.fake_ip_filter
+            .as_ref()
+            .map(|f| f.exotic_matches())
+            .unwrap_or(0)
     }
 }
 
@@ -1873,5 +1942,284 @@ mod tests {
         assert_eq!(ip, std::net::IpAddr::V4(expected));
         assert!(reply_seen.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         assert_eq!(main_seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// UDP DNS mock that always answers with `response_code` and no records.
+    async fn spawn_mock_dns_with_code(
+        response_code: op::ResponseCode,
+    ) -> u16 {
+        use tokio::net::UdpSocket;
+        let sock = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock dns");
+        let port = sock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(req) = op::Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let mut resp =
+                    op::Message::response(req.metadata.id, req.metadata.op_code);
+                resp.metadata.recursion_desired = true;
+                resp.metadata.recursion_available = true;
+                resp.metadata.response_code = response_code;
+                for q in req.queries.iter() {
+                    resp.add_query(q.clone());
+                }
+                if let Ok(bytes) = resp.to_vec() {
+                    let _ = sock.send_to(&bytes, peer).await;
+                }
+            }
+        });
+        port
+    }
+
+    fn make_ns(port: u16) -> NameServer {
+        NameServer {
+            net: DNSNetMode::Udp,
+            host: url::Host::Ipv4("127.0.0.1".parse().unwrap()),
+            port,
+            interface: None,
+            proxy: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_batch_exchange_ignores_servfail_and_uses_healthy_sibling() {
+        use crate::app::dns::config::{Config, DNSNetMode};
+        use std::collections::HashMap;
+        use tempfile::tempdir;
+        let temp_dir = tempdir().unwrap();
+        let cache_store = crate::app::profile::ThreadSafeCacheFile::new(
+            temp_dir.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+
+        let expected: Ipv4Addr = "203.0.113.7".parse().unwrap();
+        let bad_port = spawn_mock_dns_with_code(op::ResponseCode::ServFail).await;
+        let (good_port, _) = spawn_mock_dns(expected).await;
+        let port = |p: u16| NameServer {
+            net: DNSNetMode::Udp,
+            host: url::Host::Ipv4("127.0.0.1".parse().unwrap()),
+            port: p,
+            interface: None,
+            proxy: None,
+        };
+        let config = Config {
+            enable: true,
+            default_nameserver: vec![port(good_port)],
+            nameserver: vec![port(bad_port), port(good_port)],
+            ..Default::default()
+        };
+        let resolver = EnhancedResolver::new(
+            config,
+            cache_store,
+            None,
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
+        )
+        .await;
+
+        let ip = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolver.resolve("www.example.com", false),
+        )
+        .await
+        .expect("resolve timed out")
+        .expect("should succeed via healthy sibling")
+        .expect("should return an IP");
+        assert_eq!(ip, std::net::IpAddr::V4(expected));
+    }
+
+    #[tokio::test]
+    async fn test_upstream_servfail_is_an_error() {
+        use crate::app::dns::config::Config;
+        use std::collections::HashMap;
+        use tempfile::tempdir;
+        let temp_dir = tempdir().unwrap();
+        let cache_store = crate::app::profile::ThreadSafeCacheFile::new(
+            temp_dir.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+
+        let bad_port = spawn_mock_dns_with_code(op::ResponseCode::ServFail).await;
+        let ns = make_ns(bad_port);
+        let config = Config {
+            enable: true,
+            default_nameserver: vec![ns.clone()],
+            nameserver: vec![ns],
+            ..Default::default()
+        };
+        let resolver = EnhancedResolver::new(
+            config,
+            cache_store,
+            None,
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
+        )
+        .await;
+
+        let err = resolver
+            .resolve("www.example.com", false)
+            .await
+            .expect_err("SERVFAIL must not be treated as a valid answer");
+        assert!(
+            err.to_string().contains("DNS upstream error: ServFail"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_hit_preserves_nxdomain_metadata() {
+        use hickory_proto::op;
+        use std::net::Ipv4Addr;
+
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.main.clear();
+        resolver.lru_cache =
+            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+
+        let mut request = op::Message::query();
+        let mut query = op::Query::new();
+        let name = rr::Name::from_str_relaxed("nx.example")
+            .unwrap()
+            .append_domain(&rr::Name::root())
+            .unwrap();
+        query.set_name(name.clone());
+        query.set_query_type(rr::RecordType::A);
+        request.add_query(query);
+        request.metadata.recursion_desired = true;
+
+        let mut cached = op::Message::response(0, op::OpCode::Query);
+        cached.metadata.response_code = op::ResponseCode::NXDomain;
+        cached.metadata.authoritative = true;
+        cached.metadata.recursion_available = true;
+        cached.add_answer(rr::Record::from_rdata(
+            name,
+            300,
+            rr::RData::A(rr::rdata::A(Ipv4Addr::new(203, 0, 113, 9))),
+        ));
+
+        let lru_lock = resolver.lru_cache.as_ref().unwrap();
+        let q = request.queries.first().unwrap().clone();
+        lru_lock
+            .read()
+            .unwrap()
+            .entries
+            .insert(q, Ok(cached), Instant::now());
+
+        let response = resolver
+            .exchange(&request)
+            .await
+            .expect("should be served from cache");
+        assert_eq!(response.metadata.response_code, op::ResponseCode::NXDomain);
+        assert!(response.metadata.authoritative);
+        assert!(response.metadata.recursion_available);
+        assert_eq!(response.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_policy_key_is_normalized_to_lowercase() {
+        use crate::app::dns::config::{Config, DNSNetMode};
+        use std::collections::HashMap;
+        use tempfile::tempdir;
+        let temp_dir = tempdir().unwrap();
+        let cache_store = crate::app::profile::ThreadSafeCacheFile::new(
+            temp_dir.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+
+        let expected: Ipv4Addr = "203.0.113.11".parse().unwrap();
+        let (policy_port, policy_seen) = spawn_mock_dns(expected).await;
+        let (main_port, main_seen) =
+            spawn_mock_dns("203.0.113.99".parse().unwrap()).await;
+        let port = |p: u16| NameServer {
+            net: DNSNetMode::Udp,
+            host: url::Host::Ipv4("127.0.0.1".parse().unwrap()),
+            port: p,
+            interface: None,
+            proxy: None,
+        };
+        let config = Config {
+            enable: true,
+            default_nameserver: vec![port(main_port)],
+            nameserver: vec![port(main_port)],
+            nameserver_policy: HashMap::from([(
+                "+.Policy.Example.".to_string(),
+                vec![port(policy_port)],
+            )]),
+            ..Default::default()
+        };
+        let resolver = EnhancedResolver::new(
+            config,
+            cache_store,
+            None,
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
+        )
+        .await;
+
+        let ip = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolver.resolve("WWW.POLICY.EXAMPLE", false),
+        )
+        .await
+        .expect("resolve timed out")
+        .expect("should resolve via policy")
+        .expect("should return an IP");
+        assert_eq!(ip, std::net::IpAddr::V4(expected));
+        assert!(policy_seen.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(main_seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_unusable_fake_ip_range_disables_fake_ip_without_panicking() {
+        use crate::app::dns::config::Config;
+        use crate::config::def::DNSMode;
+        use std::collections::HashMap;
+        use tempfile::tempdir;
+        let temp_dir = tempdir().unwrap();
+        let cache_store = crate::app::profile::ThreadSafeCacheFile::new(
+            temp_dir.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+
+        let expected: Ipv4Addr = "203.0.113.21".parse().unwrap();
+        let (port, _) = spawn_mock_dns(expected).await;
+        let ns = make_ns(port);
+        let config = Config {
+            enable: true,
+            default_nameserver: vec![ns.clone()],
+            nameserver: vec![ns],
+            enhance_mode: DNSMode::FakeIp,
+            fake_ip_range: "198.18.0.0/31".parse::<ipnet::IpNet>().unwrap(),
+            store_fake_ip: false,
+            ..Default::default()
+        };
+        let resolver = EnhancedResolver::new(
+            config,
+            cache_store,
+            None,
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
+        )
+        .await;
+
+        assert!(!resolver.fake_ip_enabled());
+        assert!(!resolver.fake_ip_range_reserved());
+        // Enhanced resolution must fall back to the real upstream.
+        let ip = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolver.resolve("www.example.com", true),
+        )
+        .await
+        .expect("resolve timed out")
+        .expect("should resolve via main")
+        .expect("should return an IP");
+        assert_eq!(ip, std::net::IpAddr::V4(expected));
     }
 }

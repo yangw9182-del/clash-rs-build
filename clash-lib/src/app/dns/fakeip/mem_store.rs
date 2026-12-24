@@ -52,10 +52,6 @@ impl Store for InMemStore {
         Some(ip)
     }
 
-    async fn pub_by_host(&mut self, host: &str, ip: IpAddr) {
-        self.insert_pair(host, ip);
-    }
-
     async fn get_by_ip(&mut self, ip: IpAddr) -> Option<String> {
         let host = self.itoh.get_mut(&ip)?;
         // Cross-check: if htoi doesn't map this host back to the same IP,
@@ -76,6 +72,17 @@ impl Store for InMemStore {
 
     async fn del_by_ip(&mut self, ip: IpAddr) {
         if let Some(host) = self.itoh.remove(&ip) {
+            self.htoi.remove(&host);
+        }
+        // Clean up any forward entry still pointing at this IP so no stale
+        // `host -> ip` mapping can outlive the reverse entry.
+        let stale: Vec<String> = self
+            .htoi
+            .iter()
+            .filter(|(_, v)| **v == ip)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for host in stale {
             self.htoi.remove(&host);
         }
     }

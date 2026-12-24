@@ -39,6 +39,12 @@ const DEFAULT_BREAKER_FAILURES: u32 = 3;
 const DEFAULT_BREAKER_COOLDOWN_SECS: u64 = 30;
 const DEFAULT_BREAKER_EXPIRY_SECS: u64 = 60;
 
+/// Upper bounds for the env-tunable breaker knobs.  They keep a mistyped
+/// value (e.g. `999999999`) from parking a node forever or overflowing the
+/// `Instant` arithmetic in `record_failure`.
+const MAX_BREAKER_FAILURES: u32 = 1000;
+const MAX_BREAKER_SECS: u64 = 86_400;
+
 /// Tunables for the passive-failure circuit breaker.
 ///
 /// A tripped node is switched away from **regardless of tolerance** (see
@@ -68,19 +74,34 @@ impl BreakerConfig {
     }
 
     fn from_env() -> Self {
-        let failures_threshold = std::env::var("CLASH_RS_BREAKER_FAILURES")
-            .ok()
-            .and_then(|s| s.parse().ok())
+        let failures = std::env::var("CLASH_RS_BREAKER_FAILURES").ok();
+        let cooldown = std::env::var("CLASH_RS_BREAKER_COOLDOWN_SECS").ok();
+        let expiry = std::env::var("CLASH_RS_BREAKER_EXPIRY_SECS").ok();
+        Self::parse(
+            failures.as_deref(),
+            cooldown.as_deref(),
+            expiry.as_deref(),
+        )
+    }
+
+    fn parse(
+        failures: Option<&str>,
+        cooldown_secs: Option<&str>,
+        expiry_secs: Option<&str>,
+    ) -> Self {
+        let failures_threshold = failures
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|v| v.min(MAX_BREAKER_FAILURES))
             .unwrap_or(DEFAULT_BREAKER_FAILURES);
-        let cooldown_secs = std::env::var("CLASH_RS_BREAKER_COOLDOWN_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|v: &u64| *v > 0)
+        let cooldown_secs = cooldown_secs
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .map(|v| v.min(MAX_BREAKER_SECS))
             .unwrap_or(DEFAULT_BREAKER_COOLDOWN_SECS);
-        let expiry_secs = std::env::var("CLASH_RS_BREAKER_EXPIRY_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|v: &u64| *v > 0)
+        let expiry_secs = expiry_secs
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .map(|v| v.min(MAX_BREAKER_SECS))
             .unwrap_or(DEFAULT_BREAKER_EXPIRY_SECS);
         Self {
             failures_threshold,
@@ -158,7 +179,8 @@ impl CircuitBreakerState {
         // to 1
         if !was_tripped
             && record.tripped_until.is_none()
-            && now.duration_since(record.last_failure) > self.cfg.expiry
+            && now.saturating_duration_since(record.last_failure)
+                > self.cfg.expiry
         {
             record.consecutive_failures = 1;
         } else {
@@ -169,7 +191,7 @@ impl CircuitBreakerState {
         record.last_failure = now;
 
         if record.consecutive_failures >= self.cfg.failures_threshold {
-            record.tripped_until = Some(now + self.cfg.cooldown);
+            record.tripped_until = now.checked_add(self.cfg.cooldown);
             !was_tripped
         } else {
             false
@@ -1099,20 +1121,11 @@ impl GroupProxyAPIResponse for Handler {
     /// Next fastest() call will ignore tolerance and directly choose lowest
     /// latency node.
     ///
-    /// Also drops a manual pin: a latency test on the group is the user saying
-    /// "pick the fastest again", so it must undo PUT /proxies/<group>.  Before
-    /// this, the lock survived (fastest_scan returns the locked node first),
-    /// so the panel ran a test, kept showing the old node and looked broken.
+    /// A manual pin (`PUT /proxies/<group>`) is preserved: a latency test on
+    /// the group only refreshes delays, it is not an explicit "resume auto".
+    /// The pin is cleared only by selecting `""`/`auto`/`default`, or by
+    /// `fastest_scan` when the pinned node no longer exists.
     fn force_fastest(&self) {
-        // Clear the pin first, then the cache, so a concurrent fastest() cannot
-        // read the cleared lock against a cached (locked) decision.
-        if let Ok(mut lock) = self.manual_lock.lock()
-            && let Some(locked) = lock.take()
-        {
-            self.invalidate_fast_path();
-            self.has_manual_lock.store(false, Ordering::SeqCst);
-            warn!(node = locked, "force_fastest: manual lock cleared, resuming auto mode");
-        }
         self.force_switch.store(true, Ordering::Relaxed);
         // force_switch alone bypasses the cache; invalidating here keeps a
         // concurrent hit from racing us between the flag store and its read.
@@ -1361,11 +1374,12 @@ mod tests {
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
         assert_eq!(handler.get_fixed().as_deref(), Some("a"));
 
-        // force_fastest() (a group latency test) releases the pin and picks the
-        // fastest node again.
+        // force_fastest() (a group latency test) must NOT release the pin: a
+        // latency test is not an explicit "resume auto" and panels expect the
+        // pinned node to stay selected.
         handler.force_fastest();
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
-        assert_eq!(handler.get_fixed(), None);
+        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(handler.get_fixed().as_deref(), Some("a"));
 
         // Pin again to cover the explicit unlock path below.
         handler.select("a").await.unwrap();
@@ -1626,5 +1640,36 @@ mod tests {
             },
         );
         assert!(st.delay_diffs.capacity() <= super::ADAPTIVE_DEQUE_PREALLOC);
+    }
+
+    #[test]
+    fn test_breaker_parse_clamps_and_defaults() {
+        let d = super::BreakerConfig::defaults();
+        assert_eq!(d.failures_threshold, 3);
+        assert_eq!(d.cooldown, Duration::from_secs(30));
+        assert_eq!(d.expiry, Duration::from_secs(60));
+
+        // Huge values are clamped so a typo cannot park a node forever.
+        let b = super::BreakerConfig::parse(
+            Some("999999"),
+            Some("999999999"),
+            Some("999999999"),
+        );
+        assert_eq!(b.failures_threshold, super::MAX_BREAKER_FAILURES);
+        assert_eq!(b.cooldown, Duration::from_secs(super::MAX_BREAKER_SECS));
+        assert_eq!(b.expiry, Duration::from_secs(super::MAX_BREAKER_SECS));
+
+        // Invalid / zero values fall back to defaults; 0 disables the breaker.
+        let b = super::BreakerConfig::parse(Some("bad"), Some("0"), Some("-5"));
+        assert_eq!(b.failures_threshold, 3);
+        assert_eq!(b.cooldown, Duration::from_secs(30));
+        assert_eq!(b.expiry, Duration::from_secs(60));
+        let b = super::BreakerConfig::parse(Some("0"), None, None);
+        assert_eq!(b.failures_threshold, 0);
+
+        let b = super::BreakerConfig::parse(Some("2"), Some("10"), Some("45"));
+        assert_eq!(b.failures_threshold, 2);
+        assert_eq!(b.cooldown, Duration::from_secs(10));
+        assert_eq!(b.expiry, Duration::from_secs(45));
     }
 }

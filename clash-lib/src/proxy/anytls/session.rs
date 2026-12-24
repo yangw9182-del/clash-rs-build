@@ -46,11 +46,10 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30;
 /// Upper bound on how long a task waits for space in the shared session
 /// write queue before giving up (stream error / failed stream open). Prevents
 /// a stalled TLS writer from hanging new connections on the pooled session.
-const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound on how long the reader task waits to hand a PSH frame to one
-/// slow stream's inbox before failing that stream instead of blocking the
-/// whole multiplexed session.
-const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap on detached control-frame sends (FIN / heartbeat replies) waiting for
+/// writer-queue space, so a stuck peer cannot accumulate unbounded tasks.
+const CONTROL_TASK_BUDGET: usize = 16;
 /// Upper bound on reading the remainder of a frame once its first byte has
 /// arrived.  A peer that trickles frame bytes could otherwise hold the whole
 /// multiplexed session hostage without ever sending a complete frame.
@@ -135,6 +134,11 @@ pub(super) struct MuxSession {
     pool: Weak<SessionPool>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
     writer_task: Mutex<Option<JoinHandle<()>>>,
+    /// Wakes `writer_loop` when the session is closed so it never stays parked
+    /// on `rx.recv()` holding an `Arc<MuxSession>` (and keeps the session alive).
+    closed_notify: tokio::sync::Notify,
+    /// Bounds detached control-frame sender tasks.
+    control_budget: Arc<tokio::sync::Semaphore>,
 }
 
 impl MuxSession {
@@ -172,8 +176,17 @@ impl MuxSession {
         handshake.put_slice(&encode_header(CMD_PSH, 1, addr_len as u16));
         handshake.put_slice(&addr_buf[..addr_len]);
 
-        stream.write_all(&handshake).await?;
-        stream.flush().await?;
+        tokio::time::timeout(SESSION_SEND_TIMEOUT, async {
+            stream.write_all(&handshake).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "anytls handshake write timed out",
+            )
+        })??;
 
         let (reader, writer) = tokio::io::split(stream);
         let seq = pool.next_seq();
@@ -190,6 +203,10 @@ impl MuxSession {
             pool: Arc::downgrade(&pool),
             reader_task: Mutex::new(None),
             writer_task: Mutex::new(None),
+            closed_notify: tokio::sync::Notify::new(),
+            control_budget: Arc::new(tokio::sync::Semaphore::new(
+                CONTROL_TASK_BUDGET,
+            )),
         });
 
         let (stx, srx) = mpsc::channel::<Bytes>(STREAM_QUEUE_CAP);
@@ -203,17 +220,43 @@ impl MuxSession {
         );
         pool.register(Arc::downgrade(&session));
 
-        let reader_session = Arc::clone(&session);
-        let reader_handle = tokio::spawn(async move {
-            reader_session.reader_loop(reader).await;
-        });
-        *lock(&session.reader_task) = Some(reader_handle);
-
+        // Spawn and record the writer first: `close()` may run as soon as the
+        // reader task starts (e.g. immediate EOF), and it must be able to see
+        // and abort the writer task.  If the session closes during startup,
+        // abort whatever we spawned and fail instead of handing out a stream
+        // on a dead session.
         let writer_session = Arc::clone(&session);
         let writer_handle = tokio::spawn(async move {
             writer_session.writer_loop(writer, w_rx).await;
         });
         *lock(&session.writer_task) = Some(writer_handle);
+        if session.is_closed() {
+            if let Some(h) = lock(&session.writer_task).take() {
+                h.abort();
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls session closed",
+            ));
+        }
+
+        let reader_session = Arc::clone(&session);
+        let reader_handle = tokio::spawn(async move {
+            reader_session.reader_loop(reader).await;
+        });
+        *lock(&session.reader_task) = Some(reader_handle);
+        if session.is_closed() {
+            if let Some(h) = lock(&session.reader_task).take() {
+                h.abort();
+            }
+            if let Some(h) = lock(&session.writer_task).take() {
+                h.abort();
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls session closed",
+            ));
+        }
 
         Ok(MuxStream::new(session, 1, srx, end))
     }
@@ -274,8 +317,11 @@ impl MuxSession {
                     end: Arc::clone(&end),
                 },
             );
+            // Increment under the same lock `close()` drains under, so a
+            // concurrent close() cannot store `active_streams = 0` before this
+            // increment and leave the counter stuck at 1.
+            self.active_streams.fetch_add(1, Ordering::AcqRel);
         }
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
         self.clear_idle();
         let mut guard = StreamOpenGuard {
             session: Arc::clone(self),
@@ -288,8 +334,13 @@ impl MuxSession {
             .await
             .is_err()
         {
-            // Timeout or closed channel (the sender's only other error).
-            // `guard` drops here and undoes the stream registration.
+            // Timeout or closed channel.  The shared writer is stalled/dead,
+            // so close the whole session: leaving it open would hand the same
+            // stuck session back to the idle pool (prev active == 1) and the
+            // next pooled open would retry the same broken session forever.
+            // `close` drains the stream and marks `end.finished`, so the
+            // guard's drop will not mark the closed session idle.
+            self.close(Some("anytls session send failed or timed out"));
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "anytls session send failed or timed out",
@@ -357,27 +408,54 @@ impl MuxSession {
         }
     }
 
-    fn enqueue_fin(&self, sid: u32) {
+    /// Try to queue a control frame without blocking the caller.  When the
+    /// writer queue is full, a detached task is spawned only if the session's
+    /// control-task budget has a free slot.  Returns false when the frame was
+    /// dropped (queue closed, or budget exhausted).
+    fn try_send_control(&self, frame: Bytes) -> bool {
         if self.is_closed() {
-            return;
+            return false;
         }
-        let frame = Bytes::copy_from_slice(&encode_header(CMD_FIN, sid, 0));
         match self.tx.try_send(frame) {
-            Ok(()) => {}
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
             Err(mpsc::error::TrySendError::Full(frame)) => {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let tx = self.tx.clone();
-                    handle.spawn(async move {
-                        let _ = tokio::time::timeout(
-                            SESSION_SEND_TIMEOUT,
-                            tx.send(frame),
-                        )
-                        .await;
-                    });
-                }
+                let Ok(permit) = Arc::clone(&self.control_budget)
+                    .try_acquire_owned()
+                else {
+                    return false;
+                };
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return false;
+                };
+                let tx = self.tx.clone();
+                handle.spawn(async move {
+                    let _permit = permit;
+                    let _ = tokio::time::timeout(
+                        SESSION_SEND_TIMEOUT,
+                        tx.send(frame),
+                    )
+                    .await;
+                });
+                true
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
+    }
+
+    fn enqueue_fin(&self, sid: u32) {
+        let frame = Bytes::copy_from_slice(&encode_header(CMD_FIN, sid, 0));
+        if !self.try_send_control(frame) && !self.is_closed() {
+            // The writer queue has been full long enough to exhaust the
+            // control budget; the peer is effectively stalled, close so all
+            // streams fail fast instead of accumulating pending FIN tasks.
+            self.close(Some("anytls control send budget exhausted"));
+        }
+    }
+
+    /// Called by the pool owner when an idle session could not open a new
+    /// stream; closes it so it is never retried.
+    pub(super) fn close_from_pool(&self) {
+        self.close(Some("anytls idle session open failed"));
     }
 
     /// Close the session: wake all streams with an optional error, abort both
@@ -396,6 +474,9 @@ impl MuxSession {
             }
         }
         self.active_streams.store(0, Ordering::Release);
+        // Wake the writer loop (stored permit covers a close that happened
+        // before it parked in `notified()`), then abort the tasks as well.
+        self.closed_notify.notify_one();
         if let Some(h) = lock(&self.writer_task).take() {
             h.abort();
         }
@@ -484,34 +565,17 @@ impl MuxSession {
                         // Fast path: hand the frame straight to the stream's
                         // inbox when it has room.  This keeps the shared
                         // reader loop from parking on a slow consumer.
-                        let payload = match tx.try_send(payload) {
-                            Ok(()) => continue,
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                continue;
-                            }
-                            Err(mpsc::error::TrySendError::Full(payload)) => {
-                                payload
-                            }
-                        };
-                        match tokio::time::timeout(
-                            STREAM_SEND_TIMEOUT,
-                            tx.send(payload),
-                        )
-                        .await
+                        if let Err(mpsc::error::TrySendError::Full(_)) =
+                            tx.try_send(payload)
                         {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => {
-                                // Stream was removed locally; nothing to do.
-                            }
-                            Err(_) => {
-                                // Slow consumer: fail only this stream so the
-                                // rest of the multiplexed session keeps
-                                // flowing.
-                                self.fail_stream(
-                                    sid,
-                                    "anytls stream backpressure timeout".to_string(),
-                                );
-                            }
+                            // Slow consumer: never await on the shared reader
+                            // (that would head-of-line block every other
+                            // multiplexed stream).  Fail just this stream.
+                            self.fail_stream(
+                                sid,
+                                "anytls stream backpressure timeout"
+                                    .to_string(),
+                            );
                         }
                     }
                 }
@@ -565,20 +629,10 @@ impl MuxSession {
                         sid,
                         0,
                     ));
-                    if let Err(mpsc::error::TrySendError::Full(frame)) =
-                        self.tx.try_send(frame)
-                    {
-                        // Never block the reader on a full writer queue; send
-                        // the heartbeat reply from a detached task instead.
-                        let tx = self.tx.clone();
-                        tokio::spawn(async move {
-                            let _ = tokio::time::timeout(
-                                SESSION_SEND_TIMEOUT,
-                                tx.send(frame),
-                            )
-                            .await;
-                        });
-                    }
+                    // Never block the reader on a full writer queue.  A reply
+                    // is best-effort: when the control budget is exhausted it
+                    // is dropped rather than spawning an unbounded task.
+                    let _ = self.try_send_control(frame);
                 }
                 CMD_WASTE => {}
                 _ => {
@@ -599,7 +653,18 @@ impl MuxSession {
         mut writer: WriteHalf<AnyStream>,
         mut rx: mpsc::Receiver<Bytes>,
     ) {
-        while let Some(frame) = rx.recv().await {
+        loop {
+            if self.is_closed() {
+                break;
+            }
+            let frame = tokio::select! {
+                biased;
+                _ = self.closed_notify.notified() => break,
+                frame = rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
             if let Err(err) = writer.write_all(&frame).await {
                 self.close(Some(&format!("anytls session write: {err}")));
                 break;
@@ -746,10 +811,29 @@ impl AsyncWrite for MuxStream {
         }
         if let Some(p) = this.pending.as_ref() {
             let take = p.take;
+            let fin = p.fin;
             match this.poll_pending(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(())) => return Poll::Ready(Ok(take)),
+                Poll::Ready(Ok(())) => {
+                    if fin {
+                        // The pending frame was a FIN from a previous
+                        // `poll_shutdown`; the write half is now closed.
+                        this.fin_sent = true;
+                        this.shutdown_done = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "anytls stream is shut down",
+                        )));
+                    }
+                    if buf.len() < take {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "anytls pending write buffer is shorter than the queued frame",
+                        )));
+                    }
+                    return Poll::Ready(Ok(take));
+                }
             }
         }
         let max_payload = relay_buffer_size().clamp(1, MAX_FRAME_PAYLOAD);

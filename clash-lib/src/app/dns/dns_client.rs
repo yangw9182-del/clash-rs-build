@@ -25,7 +25,6 @@ use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{
     sync::RwLock,
     task::{JoinHandle, Id as TaskId},
-    time::timeout,
 };
 use tracing::{info, instrument, warn};
 
@@ -86,6 +85,7 @@ mod tests {
             iface: None,
             ecs,
             rule_dispatch: None,
+            rebuild_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -309,6 +309,10 @@ pub struct DnsClient {
     iface: Option<OutboundInterface>,
     ecs: Option<EdnsClientSubnet>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
+    /// Single-flight guard for rebuilding the underlying client.  The rebuild
+    /// itself (connect/handshake) must never run while holding the `inner`
+    /// write lock, otherwise every in-flight query blocks on a slow rebuild.
+    rebuild_lock: tokio::sync::Mutex<()>,
 }
 
 impl DnsClient {
@@ -434,6 +438,7 @@ impl DnsClient {
                     iface: opts.iface,
                     ecs: opts.ecs.clone(),
                     rule_dispatch: opts.rule_dispatch.clone(),
+                    rebuild_lock: tokio::sync::Mutex::new(()),
                 }))
             }
             DNSNetMode::Tcp => {
@@ -457,6 +462,7 @@ impl DnsClient {
                     iface: opts.iface,
                     ecs: opts.ecs.clone(),
                     rule_dispatch: opts.rule_dispatch.clone(),
+                    rebuild_lock: tokio::sync::Mutex::new(()),
                 }))
             }
             DNSNetMode::DoT => {
@@ -480,6 +486,7 @@ impl DnsClient {
                     iface: opts.iface,
                     ecs: opts.ecs.clone(),
                     rule_dispatch: opts.rule_dispatch.clone(),
+                    rebuild_lock: tokio::sync::Mutex::new(()),
                 }))
             }
             DNSNetMode::DoH => {
@@ -504,6 +511,7 @@ impl DnsClient {
                     iface: opts.iface,
                     ecs: opts.ecs.clone(),
                     rule_dispatch: opts.rule_dispatch.clone(),
+                    rebuild_lock: tokio::sync::Mutex::new(()),
                 }))
             }
             DNSNetMode::Dhcp => unreachable!("."),
@@ -581,41 +589,51 @@ impl DnsClient {
     /// driving it, establishing a new connection when the cached one is gone or
     /// its background task has finished.
     async fn ensure_client(&self) -> anyhow::Result<(DNSClient, Option<TaskId>)> {
-        {
-            let inner = self.inner.read().await;
-            if let (Some(c), Some(bg)) = (&inner.c, &inner.bg_handle) {
-                if !bg.is_finished() {
-                    return Ok((c.clone(), Some(bg.id())));
-                }
-            }
+        if let Some(found) = self.current_client().await {
+            return Ok(found);
         }
 
-        // Rebuilding stays under the write lock so a burst of queries at
-        // startup performs one handshake, not one per query.
+        // Single-flight rebuild: the handshake/connect runs without holding
+        // the `inner` write lock, so queries already on a healthy client are
+        // never stalled behind a slow rebuild.
+        let _rebuild_guard = self.rebuild_lock.lock().await;
+        if let Some(found) = self.current_client().await {
+            return Ok(found);
+        }
+
+        let had_client = {
+            let inner = self.inner.read().await;
+            inner.c.is_some()
+        };
+        let (client, bg) = self.rebuild_with_retries().await?;
         let mut inner = self.inner.write().await;
-        let alive = inner.c.is_some()
-            && inner.bg_handle.as_ref().is_some_and(|bg| !bg.is_finished());
-        if !alive {
-            let had_client = inner.c.is_some();
-            let (client, bg) = self.rebuild_with_retries().await?;
-            if let Some(dead) = inner.bg_handle.take() {
-                dead.abort();
-            }
-            inner.c.replace(client);
-            inner.bg_handle.replace(bg);
-            if had_client {
-                warn!(
-                    "dns client background task is finished, likely connection \
-                     closed, restarting a new one"
-                );
-            } else {
-                info!("initializing dns client: {}", &self.cfg);
-            }
+        if let Some(dead) = inner.bg_handle.take() {
+            dead.abort();
+        }
+        inner.c.replace(client);
+        inner.bg_handle.replace(bg);
+        if had_client {
+            warn!(
+                "dns client background task is finished, likely connection \
+                 closed, restarting a new one"
+            );
+        } else {
+            info!("initializing dns client: {}", &self.cfg);
         }
         Ok((
             inner.c.clone().expect("client set above"),
             inner.bg_handle.as_ref().map(JoinHandle::id),
         ))
+    }
+
+    async fn current_client(&self) -> Option<(DNSClient, Option<TaskId>)> {
+        let inner = self.inner.read().await;
+        match (&inner.c, &inner.bg_handle) {
+            (Some(c), Some(bg)) if !bg.is_finished() => {
+                Some((c.clone(), Some(bg.id())))
+            }
+            _ => None,
+        }
     }
 
     /// Forget the cached connection if `bg` is still the one driving it.
@@ -642,15 +660,40 @@ impl DnsClient {
         &self,
         req: DnsRequest,
         client: DNSClient,
-    ) -> anyhow::Result<Message> {
+        deadline: tokio::time::Instant,
+    ) -> Result<Message, SendFailure> {
         let response: op::DnsResponse =
-            timeout(DNS_REQUEST_TIMEOUT, client.send(req).first_answer())
+            tokio::time::timeout_at(deadline, client.send(req).first_answer())
                 .await
-                .map_err(|_| {
-                    anyhow!("dns request timed out after {:?}", DNS_REQUEST_TIMEOUT)
-                })?
-                .map_err(|x| Error::DNSError(x.to_string()))?;
+                .map_err(|_| SendFailure::Timeout)?
+                .map_err(|x| match x {
+                    hickory_net::NetError::Timeout => SendFailure::Timeout,
+                    other => SendFailure::Transport(
+                        Error::DNSError(other.to_string()).into(),
+                    ),
+                })?;
         Ok(response.into_message())
+    }
+}
+
+/// Why one DNS send attempt failed.
+///
+/// A timeout usually means the upstream is lossy or slow, not that the shared
+/// connection is dead; aborting and rebuilding the transport for every timeout
+/// caused a rebuild storm on packet loss and multiplied query latency.
+enum SendFailure {
+    Timeout,
+    Transport(anyhow::Error),
+}
+
+impl From<SendFailure> for anyhow::Error {
+    fn from(value: SendFailure) -> Self {
+        match value {
+            SendFailure::Timeout => {
+                anyhow!("dns request timed out after {:?}", DNS_REQUEST_TIMEOUT)
+            }
+            SendFailure::Transport(e) => e,
+        }
     }
 }
 
@@ -671,13 +714,26 @@ impl Client for DnsClient {
         }
 
         let (client, bg_id) = self.ensure_client().await?;
+        // Both attempts share one 2x budget so a single exchange cannot exceed
+        // ~8s even when each attempt times out.
+        let deadline = tokio::time::Instant::now() + DNS_REQUEST_TIMEOUT * 2;
 
         // A single retry: the failure mode here is a connection the server
         // already closed, so the very next attempt is made on a fresh socket.
+        // Timeouts retry on the same client (no discard/rebuild) so a lossy
+        // upstream does not tear down the shared transport for every query.
         // Measured on the router, an immediate re-query succeeded every time.
-        match self.send_once(req.clone(), client).await {
+        match self.send_once(req.clone(), client.clone(), deadline).await {
             Ok(response) => Ok(response),
-            Err(e) => {
+            Err(SendFailure::Timeout) => {
+                warn!(
+                    "{}: dns request timed out, retrying once on the same \
+                     client",
+                    self.id()
+                );
+                self.send_once(req, client, deadline).await.map_err(Into::into)
+            }
+            Err(SendFailure::Transport(e)) => {
                 warn!(
                     "{}: dns request failed ({e:#}), dropping connection and \
                      retrying once",
@@ -685,7 +741,7 @@ impl Client for DnsClient {
                 );
                 self.discard_client_if_current(bg_id).await;
                 let (client, _) = self.ensure_client().await?;
-                self.send_once(req, client).await
+                self.send_once(req, client, deadline).await.map_err(Into::into)
             }
         }
     }

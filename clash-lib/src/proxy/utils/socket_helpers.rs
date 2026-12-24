@@ -42,7 +42,12 @@ pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
 /// Default TCP dial timeout.  Was a hard-coded `Duration::from_secs(10)`.
 pub const DEFAULT_DIAL_TIMEOUT_SECS: u64 = 10;
 
-/// Parse `CLASH_RS_DIAL_TIMEOUT_MS` (milliseconds, must be ≥ 100).
+/// Upper bound for `CLASH_RS_DIAL_TIMEOUT_MS` (5 minutes).  Keeps a typo such
+/// as `1000000000` from making every dial hang for weeks.
+pub const MAX_DIAL_TIMEOUT_MS: u64 = 300_000;
+
+/// Parse `CLASH_RS_DIAL_TIMEOUT_MS` (milliseconds, must be ≥ 100 and is capped
+/// at [`MAX_DIAL_TIMEOUT_MS`]).
 ///
 /// The router sees batches of SYN loss upstream that surface as a flat 10s
 /// stall (the SYN retransmits at 1s / 3s / 7s, and the kernel gives up only
@@ -53,7 +58,7 @@ pub fn dial_timeout_from_env(value: Option<&str>) -> Duration {
     value
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|ms| *ms >= 100)
-        .map(Duration::from_millis)
+        .map(|ms| Duration::from_millis(ms.min(MAX_DIAL_TIMEOUT_MS)))
         .unwrap_or(Duration::from_secs(DEFAULT_DIAL_TIMEOUT_SECS))
 }
 
@@ -737,6 +742,20 @@ mod tests {
             super::dial_timeout_from_env(Some("100")),
             Duration::from_millis(100),
             "100ms is the smallest accepted value"
+        );
+        assert_eq!(
+            super::dial_timeout_from_env(Some("300000")),
+            Duration::from_millis(super::MAX_DIAL_TIMEOUT_MS)
+        );
+        assert_eq!(
+            super::dial_timeout_from_env(Some("300001")),
+            Duration::from_millis(super::MAX_DIAL_TIMEOUT_MS),
+            "values above the cap are clamped"
+        );
+        assert_eq!(
+            super::dial_timeout_from_env(Some("18446744073709551615")),
+            Duration::from_millis(super::MAX_DIAL_TIMEOUT_MS),
+            "u64::MAX is clamped instead of hanging forever"
         );
     }
 

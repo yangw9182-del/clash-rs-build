@@ -242,14 +242,16 @@ impl ThreadSafeCacheFile {
         }
     }
 
+    /// Legacy single-direction API.  Kept for callers/tests, but it now
+    /// writes the complete symmetric pair so the two tables can never drift
+    /// apart just because a caller only knew one side.
     pub async fn set_ip_to_host(&self, ip: &str, host: &str) {
-        self.inner.write().await.set_ip_to_host(ip, host);
-        self.mark_dirty();
+        self.set_fake_ip_pair(ip, host).await;
     }
 
+    /// Legacy single-direction API; delegates to [`Self::set_fake_ip_pair`].
     pub async fn set_host_to_ip(&self, host: &str, ip: &str) {
-        self.inner.write().await.set_host_to_ip(host, ip);
-        self.mark_dirty();
+        self.set_fake_ip_pair(ip, host).await;
     }
 
     /// Insert both directions of a fake-IP pair under one lock.
@@ -279,6 +281,13 @@ impl ThreadSafeCacheFile {
 
     pub async fn delete_fake_ip_pair(&self, ip: &str, host: &str) {
         self.inner.write().await.delete_fake_ip_pair(ip, host);
+        self.mark_dirty();
+    }
+
+    /// Delete every table entry referencing `ip`, whatever hostname it was
+    /// paired with.  Used by the fake-IP store when only the address is known.
+    pub async fn delete_fake_ip_by_ip(&self, ip: &str) {
+        self.inner.write().await.delete_fake_ip_by_ip(ip);
         self.mark_dirty();
     }
 
@@ -385,16 +394,18 @@ impl CacheFile {
         self.db.selected.clone()
     }
 
+    /// Legacy single-direction API.  Writes the complete pair (both tables)
+    /// so the symmetry pass in `enforce_fake_ip_limit` can never observe a
+    /// half-written mapping.
+    #[allow(dead_code)]
     pub fn set_ip_to_host(&mut self, ip: &str, host: &str) {
-        self.db.ip_to_host.insert(ip.to_string(), host.to_string());
-        self.age.touch(host);
-        self.enforce_fake_ip_limit();
+        self.set_fake_ip_pair(ip, host);
     }
 
+    /// Legacy single-direction API; delegates to [`Self::set_fake_ip_pair`].
+    #[allow(dead_code)]
     pub fn set_host_to_ip(&mut self, host: &str, ip: &str) {
-        self.db.host_to_ip.insert(host.to_string(), ip.to_string());
-        self.age.touch(host);
-        self.enforce_fake_ip_limit();
+        self.set_fake_ip_pair(ip, host);
     }
 
     /// Insert a complete fake-IP pair under one lock and run the eviction
@@ -413,52 +424,100 @@ impl CacheFile {
         // host re-allocated to a new address must not keep its old reverse
         // mapping, and an address reused for another host must not keep
         // pointing at the previous one.
-        if let Some(old_ip) = self.db.host_to_ip.insert(host.to_string(), ip.to_string()) {
-            if old_ip != ip
-                && self.db.ip_to_host.get(old_ip.as_str()).map(String::as_str) == Some(host)
-            {
-                self.db.ip_to_host.remove(old_ip.as_str());
-            }
+        if let Some(old_ip) = self.db.host_to_ip.insert(host.to_string(), ip.to_string())
+            && old_ip != ip
+            && self.db.ip_to_host.get(old_ip.as_str()).map(String::as_str) == Some(host)
+        {
+            self.db.ip_to_host.remove(old_ip.as_str());
         }
-        if let Some(old_host) = self.db.ip_to_host.insert(ip.to_string(), host.to_string()) {
-            if old_host != host
-                && self.db.host_to_ip.get(old_host.as_str()).map(String::as_str) == Some(ip)
-            {
-                self.db.host_to_ip.remove(old_host.as_str());
-                self.age.forget(&old_host);
-            }
+        if let Some(old_host) = self.db.ip_to_host.insert(ip.to_string(), host.to_string())
+            && old_host != host
+            && self.db.host_to_ip.get(old_host.as_str()).map(String::as_str) == Some(ip)
+        {
+            self.db.host_to_ip.remove(old_host.as_str());
+            self.age.forget(&old_host);
         }
         self.age.touch(host);
         self.enforce_fake_ip_limit();
     }
 
+    /// Look up the partner of `ip_or_host`.  Only a pair whose two tables
+    /// point at each other is trusted; an asymmetric leftover is cleaned from
+    /// both tables and reported as a miss.
     pub fn get_fake_ip(&mut self, ip_or_host: &str) -> Option<String> {
-        let hit = self
-            .db
-            .ip_to_host
-            .get(ip_or_host)
-            .or_else(|| self.db.host_to_ip.get(ip_or_host))
-            .cloned();
-        // Refresh recency so an actively used domain is never the eviction
-        // victim.  `get_by_ip` lookups give us the IP, so map back to the
-        // hostname before touching.
-        if let Some(v) = hit.as_ref() {
-            let host = if self.db.host_to_ip.contains_key(ip_or_host) {
-                Some(ip_or_host)
-            } else {
-                Some(v.as_str())
-            };
-            if let Some(h) = host {
-                self.age.touch(h);
+        if let Some(host) = self.db.ip_to_host.get(ip_or_host).cloned() {
+            if self.db.host_to_ip.get(host.as_str()).map(String::as_str)
+                == Some(ip_or_host)
+            {
+                self.age.touch(&host);
+                return Some(host);
             }
+            // Reverse entry points at a host that no longer maps back here.
+            self.db.ip_to_host.remove(ip_or_host);
+            self.db.host_to_ip.remove(host.as_str());
+            self.age.forget(&host);
+            return None;
         }
-        hit
+        if let Some(ip) = self.db.host_to_ip.get(ip_or_host).cloned() {
+            if self.db.ip_to_host.get(ip.as_str()).map(String::as_str)
+                == Some(ip_or_host)
+            {
+                // Refresh recency so an actively used domain is never the
+                // eviction victim.
+                self.age.touch(ip_or_host);
+                return Some(ip);
+            }
+            // Forward entry points at an IP that no longer maps back here.
+            self.db.host_to_ip.remove(ip_or_host);
+            self.db.ip_to_host.remove(ip.as_str());
+            self.age.forget(ip_or_host);
+            return None;
+        }
+        None
     }
 
     pub fn delete_fake_ip_pair(&mut self, ip: &str, host: &str) {
-        self.db.ip_to_host.remove(ip);
-        self.db.host_to_ip.remove(host);
+        let reverse_host = self.db.ip_to_host.remove(ip);
+        let forward_ip = self.db.host_to_ip.remove(host);
+        if let Some(actual) = reverse_host {
+            if actual != host
+                && self.db.host_to_ip.get(actual.as_str()).map(String::as_str)
+                    == Some(ip)
+            {
+                self.db.host_to_ip.remove(actual.as_str());
+            }
+            self.age.forget(&actual);
+        }
+        if let Some(other_ip) = forward_ip
+            && other_ip != ip
+            && self.db.ip_to_host.get(other_ip.as_str()).map(String::as_str) == Some(host)
+        {
+            self.db.ip_to_host.remove(other_ip.as_str());
+        }
         self.age.forget(host);
+    }
+
+    /// Remove every table entry that references `ip`, even if the caller no
+    /// longer knows the hostname (or the two tables disagree).
+    pub fn delete_fake_ip_by_ip(&mut self, ip: &str) {
+        if let Some(host) = self.db.ip_to_host.remove(ip) {
+            if self.db.host_to_ip.get(host.as_str()).map(String::as_str) == Some(ip)
+            {
+                self.db.host_to_ip.remove(host.as_str());
+            }
+            self.age.forget(&host);
+        }
+        let stale: Vec<String> = self
+            .db
+            .host_to_ip
+            .iter()
+            .filter(|(_, v)| v.as_str() == ip)
+            .map(|(h, _)| h.clone())
+            .collect();
+        for host in stale {
+            self.db.host_to_ip.remove(host.as_str());
+            self.age.forget(&host);
+        }
     }
 
     pub fn flush_fake_ip(&mut self) {
@@ -479,6 +538,19 @@ impl CacheFile {
         while let Some(host) = self.age.pop_expired(self.fake_ip_ttl, now) {
             if let Some(ip) = self.db.host_to_ip.remove(host.as_str()) {
                 self.db.ip_to_host.remove(ip.as_str());
+            } else {
+                // Age entry without a forward mapping: drop any reverse
+                // entries still pointing at this hostname.
+                let stale: Vec<String> = self
+                    .db
+                    .ip_to_host
+                    .iter()
+                    .filter(|(_, h)| h.as_str() == host.as_str())
+                    .map(|(ip, _)| ip.clone())
+                    .collect();
+                for ip in stale {
+                    self.db.ip_to_host.remove(ip.as_str());
+                }
             }
         }
 
@@ -500,6 +572,7 @@ impl CacheFile {
                         if let Some(ip) = self.db.host_to_ip.remove(host.as_str()) {
                             self.db.ip_to_host.remove(ip.as_str());
                         }
+                        self.age.forget(&host);
                     } else {
                         break;
                     }
@@ -508,20 +581,40 @@ impl CacheFile {
             guard -= 1;
         }
 
-        // Keep the two tables symmetric; a dangling reverse mapping means a
-        // fake IP that resolves to a hostname we no longer track, which is
-        // exactly the kind of leak that made RSS climb.
-        if self.db.ip_to_host.len() != self.db.host_to_ip.len() {
-            let stale: Vec<String> = self
-                .db
-                .ip_to_host
-                .iter()
-                .filter(|(_, h)| !self.db.host_to_ip.contains_key(h.as_str()))
-                .map(|(ip, _)| ip.clone())
-                .collect();
-            for ip in stale {
-                self.db.ip_to_host.remove(ip.as_str());
+        // Keep the two tables symmetric; any entry whose partner is missing or
+        // points elsewhere is a leak (a fake IP resolving to an untracked
+        // hostname, or a hostname holding an address that names someone else),
+        // so clean both directions unconditionally.
+        let stale_ips: Vec<String> = self
+            .db
+            .ip_to_host
+            .iter()
+            .filter(|(ip, h)| {
+                self.db.host_to_ip.get(h.as_str()).map(String::as_str)
+                    != Some(ip.as_str())
+            })
+            .map(|(ip, _)| ip.clone())
+            .collect();
+        for ip in stale_ips {
+            if let Some(host) = self.db.ip_to_host.remove(ip.as_str())
+                && !self.db.host_to_ip.contains_key(host.as_str())
+            {
+                self.age.forget(&host);
             }
+        }
+        let stale_hosts: Vec<String> = self
+            .db
+            .host_to_ip
+            .iter()
+            .filter(|(h, ip)| {
+                self.db.ip_to_host.get(ip.as_str()).map(String::as_str)
+                    != Some(h.as_str())
+            })
+            .map(|(h, _)| h.clone())
+            .collect();
+        for host in stale_hosts {
+            self.db.host_to_ip.remove(host.as_str());
+            self.age.forget(&host);
         }
     }
 
@@ -579,25 +672,24 @@ fn fake_ip_ttl() -> Duration {
 
 /// Shrink a freshly-loaded `Db` down to `cap` fake-IP pairs.
 ///
-/// Prefers recency but has no timestamps to work with (the old file format
-/// did not store any), so it keeps the last-inserted entries, which in
-/// practice are the most recently resolved domains.
+/// The on-disk format carries no timestamps and `Db` stores the mapping in
+/// `HashMap`s, which have no insertion order: there is no recency to prefer,
+/// so this keeps an arbitrary `cap` entries and drops the rest.  Capacity is
+/// the only guarantee; recency ordering starts once the process is running.
 fn trim_to_cap(db: &mut Db, cap: usize) -> usize {
-    if db.host_to_ip.len() <= cap {
-        return 0;
-    }
-    let target = cap;
     let mut dropped = 0usize;
-    let keep: Vec<String> = db
-        .host_to_ip
-        .keys()
-        .skip(target)
-        .cloned()
-        .collect();
-    for host in keep {
-        if let Some(ip) = db.host_to_ip.remove(host.as_str()) {
-            db.ip_to_host.remove(ip.as_str());
-            dropped += 1;
+    if db.host_to_ip.len() > cap {
+        let evict: Vec<String> = db
+            .host_to_ip
+            .keys()
+            .skip(cap)
+            .cloned()
+            .collect();
+        for host in evict {
+            if let Some(ip) = db.host_to_ip.remove(host.as_str()) {
+                db.ip_to_host.remove(ip.as_str());
+                dropped += 1;
+            }
         }
     }
     if db.selected.len() > DEFAULT_SELECTED_CAPACITY {
@@ -712,25 +804,72 @@ mod tests {
         );
     }
 
-    /// Records the bug the pair-write fixes: inserting the two directions in
-    /// two separate calls (what `FileStore` used to do) lets the symmetry pass
-    /// delete the reverse entry, so the fake IP can no longer be resolved back
-    /// to `a.com`.  `set_fake_ip_pair` must not do that.
+    /// Legacy single-direction setters now write the full pair, so neither
+    /// call can leave one table populated without the other.
     #[test]
-    fn two_step_write_loses_the_reverse_entry_pair_write_keeps_it() {
+    fn legacy_single_direction_setters_keep_pairs_symmetric() {
         let mut stepwise = cache_with(Db::empty(), 4096);
         stepwise.set_ip_to_host("198.18.0.2", "a.com");
-        stepwise.set_host_to_ip("a.com", "198.18.0.2");
-        assert!(
-            !stepwise.db.ip_to_host.contains_key("198.18.0.2"),
-            "two-step write is exactly the regression this test pins"
+        assert_eq!(
+            stepwise.db.host_to_ip.get("a.com").map(String::as_str),
+            Some("198.18.0.2")
+        );
+        assert_eq!(
+            stepwise.db.ip_to_host.get("198.18.0.2").map(String::as_str),
+            Some("a.com")
         );
 
-        let mut paired = cache_with(Db::empty(), 4096);
-        paired.set_fake_ip_pair("198.18.0.2", "a.com");
-        assert!(
-            paired.db.ip_to_host.contains_key("198.18.0.2"),
-            "atomic write keeps the reverse entry"
+        stepwise.set_host_to_ip("b.com", "198.18.0.3");
+        assert_eq!(
+            stepwise.db.host_to_ip.get("b.com").map(String::as_str),
+            Some("198.18.0.3")
         );
+        assert_eq!(
+            stepwise.db.ip_to_host.get("198.18.0.3").map(String::as_str),
+            Some("b.com")
+        );
+        assert_eq!(stepwise.db.host_to_ip.len(), 2);
+        assert_eq!(stepwise.db.ip_to_host.len(), 2);
+    }
+
+    #[test]
+    fn mismatched_pairs_are_cleaned_on_lookup_and_enforce() {
+        let mut cache = cache_with(Db::empty(), 4096);
+        // ip_to_host says .2 -> a.com but host_to_ip says a.com -> .9.
+        cache.db.ip_to_host.insert("198.18.0.2".into(), "a.com".into());
+        cache.db.host_to_ip.insert("a.com".into(), "198.18.0.9".into());
+        assert!(cache.get_fake_ip("198.18.0.2").is_none());
+        assert!(!cache.db.ip_to_host.contains_key("198.18.0.2"));
+        assert!(!cache.db.host_to_ip.contains_key("a.com"));
+
+        // Dangling forward entry only: must be removed by the symmetry pass.
+        let mut cache = cache_with(Db::empty(), 4096);
+        cache.db.ip_to_host.insert("198.18.0.2".into(), "a.com".into());
+        cache.db.host_to_ip.insert("b.com".into(), "198.18.0.3".into());
+        cache.enforce_fake_ip_limit();
+        assert!(!cache.db.ip_to_host.contains_key("198.18.0.2"));
+        assert!(!cache.db.host_to_ip.contains_key("b.com"));
+        assert!(cache.db.ip_to_host.is_empty());
+        assert!(cache.db.host_to_ip.is_empty());
+
+        // Dangling reverse entry only.
+        let mut cache = cache_with(Db::empty(), 4096);
+        cache.db.ip_to_host.insert("198.18.0.2".into(), "a.com".into());
+        cache.enforce_fake_ip_limit();
+        assert!(cache.db.ip_to_host.is_empty());
+    }
+
+    #[test]
+    fn delete_fake_ip_by_ip_cleans_both_tables() {
+        let mut cache = cache_with(Db::empty(), 4096);
+        cache.set_fake_ip_pair("198.18.0.2", "a.com");
+        cache.set_fake_ip_pair("198.18.0.3", "b.com");
+        cache.db.host_to_ip.insert("ghost.com".into(), "198.18.0.2".into());
+        cache.delete_fake_ip_by_ip("198.18.0.2");
+        assert!(!cache.db.ip_to_host.contains_key("198.18.0.2"));
+        assert!(!cache.db.host_to_ip.contains_key("a.com"));
+        assert!(!cache.db.host_to_ip.contains_key("ghost.com"));
+        assert!(cache.db.ip_to_host.contains_key("198.18.0.3"));
+        assert!(cache.db.host_to_ip.contains_key("b.com"));
     }
 }

@@ -168,6 +168,14 @@ pub trait ClashResolver: Sync + Send {
     fn fake_ip_filter_hits(&self) -> Vec<FakeIPFilterHit> {
         Vec::new()
     }
+
+    /// How many skip decisions matched an exotic (glob) pattern.  Exotic
+    /// patterns cannot be attributed to a single pattern key, so they are
+    /// counted rather than recorded per-host.  Default `0` for resolvers that
+    /// run no filter.
+    fn fake_ip_filter_exotic_matches(&self) -> u64 {
+        0
+    }
 }
 
 /// Returns the IP address if `host` is a valid IP literal, otherwise `None`.

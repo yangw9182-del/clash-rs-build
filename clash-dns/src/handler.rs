@@ -60,6 +60,10 @@ pub enum DNSError {
     InvalidOpQuery(String),
     #[error("query failed: {0}")]
     QueryFailed(String),
+    /// A response was already handed to `send_response` but writing it failed.
+    /// The caller must not send a second response.
+    #[error("failed to send response: {0}")]
+    ResponseSent(String),
 }
 
 impl<X> DnsHandler<X>
@@ -72,17 +76,39 @@ where
         response_handle: &mut H,
     ) -> Result<ResponseInfo, DNSError> {
         if request.metadata.op_code != OpCode::Query {
-            return Err(DNSError::InvalidOpQuery(format!(
+            let msg = format!(
                 "invalid OP code: {}",
                 request.metadata.op_code
-            )));
+            );
+            debug!("dns request error: {msg}");
+            let mut metadata =
+                Metadata::response_from_request(&request.metadata);
+            metadata.response_code = ResponseCode::NotImp;
+            metadata.recursion_available = true;
+            let resp = MessageResponseBuilder::from_message_request(request)
+                .build_no_records(metadata);
+            return response_handle
+                .send_response(resp)
+                .await
+                .map_err(|e| DNSError::ResponseSent(e.to_string()));
         }
 
         if request.metadata.message_type != MessageType::Query {
-            return Err(DNSError::InvalidOpQuery(format!(
+            let msg = format!(
                 "invalid message type: {}",
                 request.metadata.message_type
-            )));
+            );
+            debug!("dns request error: {msg}");
+            let mut metadata =
+                Metadata::response_from_request(&request.metadata);
+            metadata.response_code = ResponseCode::FormErr;
+            metadata.recursion_available = true;
+            let resp = MessageResponseBuilder::from_message_request(request)
+                .build_no_records(metadata);
+            return response_handle
+                .send_response(resp)
+                .await
+                .map_err(|e| DNSError::ResponseSent(e.to_string()));
         }
 
         let mut metadata = Metadata::response_from_request(&request.metadata);
@@ -101,7 +127,7 @@ where
             return response_handle
                 .send_response(resp)
                 .await
-                .map_err(|e| DNSError::QueryFailed(e.to_string()));
+                .map_err(|e| DNSError::ResponseSent(e.to_string()));
         }
 
         let mut m = Message::new(
@@ -154,7 +180,7 @@ where
                 Ok(response_handle
                     .send_response(rv)
                     .await
-                    .map_err(|e| DNSError::QueryFailed(e.to_string()))?)
+                    .map_err(|e| DNSError::ResponseSent(e.to_string()))?)
             }
             Err(e) => {
                 debug!("dns resolve error: {}", e);
@@ -184,6 +210,16 @@ where
 
         match self.handle(request, &mut response_handle).await {
             Ok(info) => info,
+            Err(DNSError::ResponseSent(send_err)) => {
+                // A response was already attempted (NOTIMP/FORMERR/no-data or
+                // the upstream answer); do not send a second SERVFAIL.
+                debug!(
+                    "failed to send response to {}: {}",
+                    request.src(),
+                    send_err
+                );
+                fallback_header(request)
+            }
             Err(e) => {
                 debug!("dns request error: {}", e);
                 // Returning a header alone is not enough: hickory's server
@@ -206,18 +242,26 @@ where
                             request.src(),
                             send_err
                         );
-                        Header {
-                            metadata: Metadata::response_from_request(
-                                &request.metadata,
-                            ),
-                            counts: HeaderCounts::default(),
-                        }
-                        .into()
+                        fallback_header(request)
                     }
                 }
             }
         }
     }
+}
+
+/// Response header used when no response could be handed to hickory at all.
+/// It keeps the SERVFAIL + recursion-available semantics instead of the bare
+/// default metadata.
+fn fallback_header(request: &Request) -> ResponseInfo {
+    let mut metadata = Metadata::response_from_request(&request.metadata);
+    metadata.response_code = ResponseCode::ServFail;
+    metadata.recursion_available = true;
+    Header {
+        metadata,
+        counts: HeaderCounts::default(),
+    }
+    .into()
 }
 
 static DEFAULT_DNS_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -413,7 +457,11 @@ mod tests {
         tls::tls_client_connect,
         udp::UdpClientStream,
     };
-    use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
+    use hickory_proto::{
+        op::{Metadata, ResponseCode},
+        rr::{DNSClass, Name, RData, RecordType},
+    };
+    use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
     use rustls::{ClientConfig, pki_types::ServerName};
     use std::{sync::Arc, time::Duration};
     use tokio::{
@@ -629,5 +677,237 @@ mod tests {
 
         send_query(&mut client).await?;
         Ok(())
+    }
+
+    /// Response handler that records the metadata of every response it is
+    /// asked to send and can be told to fail (simulating a dead client).
+    #[derive(Clone)]
+    struct CaptureResponse {
+        sent: Arc<std::sync::Mutex<Vec<Metadata>>>,
+        fail: bool,
+    }
+
+    impl CaptureResponse {
+        fn new(fail: bool) -> Self {
+            Self {
+                sent: Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail,
+            }
+        }
+
+        fn codes(&self) -> Vec<(ResponseCode, bool)> {
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|m| (m.response_code, m.recursion_available))
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ResponseHandler for CaptureResponse {
+        async fn send_response<'a>(
+            &mut self,
+            response: hickory_server::zone_handler::MessageResponse<
+                '_,
+                'a,
+                impl Iterator<Item = &'a hickory_proto::rr::Record> + Send + 'a,
+                impl Iterator<Item = &'a hickory_proto::rr::Record> + Send + 'a,
+                impl Iterator<Item = &'a hickory_proto::rr::Record> + Send + 'a,
+                impl Iterator<Item = &'a hickory_proto::rr::Record> + Send + 'a,
+            >,
+        ) -> Result<ResponseInfo, hickory_net::NetError> {
+            let metadata = *response.metadata();
+            self.sent.lock().unwrap().push(metadata);
+            if self.fail {
+                return Err(hickory_net::NetError::Message("send failed"));
+            }
+            Ok(hickory_proto::op::Header {
+                metadata,
+                counts: hickory_proto::op::HeaderCounts::default(),
+            }
+            .into())
+        }
+    }
+
+    fn make_request(msg: &hickory_proto::op::Message) -> Request {
+        let bytes = msg.to_vec().unwrap();
+        Request::from_bytes(
+            bytes,
+            "127.0.0.1:5300".parse().unwrap(),
+            hickory_net::xfer::Protocol::Udp,
+        )
+        .unwrap()
+    }
+
+    fn query_message(name: &str, rtype: RecordType) -> hickory_proto::op::Message {
+        let mut msg = hickory_proto::op::Message::query();
+        let mut q = hickory_proto::op::Query::new();
+        q.set_name(Name::from_ascii(name).unwrap());
+        q.set_query_type(rtype);
+        q.set_query_class(DNSClass::IN);
+        msg.add_query(q);
+        msg
+    }
+
+    fn mock_exchanger_never_called() -> MockDnsMessageExchanger {
+        let mut mock = MockDnsMessageExchanger::new();
+        mock.expect_ipv6().returning(|| false);
+        mock.expect_exchange().never();
+        mock
+    }
+
+    #[tokio::test]
+    async fn test_non_query_opcode_gets_notimp() {
+        setup_default_crypto_provider();
+        let handler = super::DnsHandler {
+            exchanger: mock_exchanger_never_called(),
+        };
+        let mut msg = query_message("www.example.com.", RecordType::A);
+        msg.metadata.op_code = hickory_proto::op::OpCode::Notify;
+        let request = make_request(&msg);
+        let mut resp = CaptureResponse::new(false);
+
+        let info = handler.handle(&request, &mut resp).await.unwrap();
+        assert_eq!(info.response_code, ResponseCode::NotImp);
+        assert_eq!(
+            resp.codes(),
+            vec![(ResponseCode::NotImp, true)],
+            "exactly one NOTIMP response with RA set"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_response_message_gets_formerr() {
+        setup_default_crypto_provider();
+        let handler = super::DnsHandler {
+            exchanger: mock_exchanger_never_called(),
+        };
+        let msg = hickory_proto::op::Message::response(
+            42,
+            hickory_proto::op::OpCode::Query,
+        );
+        let request = make_request(&msg);
+        let mut resp = CaptureResponse::new(false);
+
+        let info = handler.handle(&request, &mut resp).await.unwrap();
+        assert_eq!(info.response_code, ResponseCode::FormErr);
+        assert_eq!(resp.codes(), vec![(ResponseCode::FormErr, true)]);
+    }
+
+    #[tokio::test]
+    async fn test_upstream_error_sends_explicit_servfail() {
+        setup_default_crypto_provider();
+        let mut mock = MockDnsMessageExchanger::new();
+        mock.expect_ipv6().returning(|| false);
+        mock.expect_exchange().returning(|_| {
+            async {
+                Err(super::DNSError::QueryFailed("upstream down".to_string()))
+            }
+            .boxed()
+        });
+        let handler = super::DnsHandler { exchanger: mock };
+        let request = make_request(&query_message(
+            "www.example.com.",
+            RecordType::A,
+        ));
+        let resp = CaptureResponse::new(false);
+
+        let info = RequestHandler::handle_request::<
+            CaptureResponse,
+            hickory_net::runtime::TokioTime,
+        >(&handler, &request, resp.clone())
+        .await;
+        assert_eq!(info.response_code, ResponseCode::ServFail);
+        assert_eq!(resp.codes(), vec![(ResponseCode::ServFail, true)]);
+    }
+
+    #[tokio::test]
+    async fn test_response_metadata_is_copied_from_upstream() {
+        setup_default_crypto_provider();
+        let mut mock = MockDnsMessageExchanger::new();
+        mock.expect_ipv6().returning(|| false);
+        mock.expect_exchange().returning(|_| {
+            async {
+                let mut m = hickory_proto::op::Message::response(
+                    0,
+                    hickory_proto::op::OpCode::Query,
+                );
+                m.metadata.response_code = ResponseCode::NXDomain;
+                m.metadata.authoritative = true;
+                m.metadata.recursion_available = true;
+                Ok(m)
+            }
+            .boxed()
+        });
+        let handler = super::DnsHandler { exchanger: mock };
+        let request = make_request(&query_message(
+            "www.example.com.",
+            RecordType::A,
+        ));
+        let mut resp = CaptureResponse::new(false);
+
+        let info = handler.handle(&request, &mut resp).await.unwrap();
+        assert_eq!(info.response_code, ResponseCode::NXDomain);
+        assert!(info.authoritative);
+        assert!(info.recursion_available);
+        let sent = resp.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].response_code, ResponseCode::NXDomain);
+        assert!(sent[0].recursion_available);
+    }
+
+    #[tokio::test]
+    async fn test_send_failure_does_not_send_twice() {
+        setup_default_crypto_provider();
+        let mut mock = MockDnsMessageExchanger::new();
+        mock.expect_ipv6().returning(|| false);
+        mock.expect_exchange().returning(|_| {
+            async {
+                Err(super::DNSError::QueryFailed("upstream down".to_string()))
+            }
+            .boxed()
+        });
+        let handler = super::DnsHandler { exchanger: mock };
+        let request = make_request(&query_message(
+            "www.example.com.",
+            RecordType::A,
+        ));
+        let resp = CaptureResponse::new(true);
+
+        let info = RequestHandler::handle_request::<
+            CaptureResponse,
+            hickory_net::runtime::TokioTime,
+        >(&handler, &request, resp.clone())
+        .await;
+        // The SERVFAIL send failed: no second response is attempted, and the
+        // returned header still reports SERVFAIL with RA set.
+        assert_eq!(info.response_code, ResponseCode::ServFail);
+        assert!(info.recursion_available);
+        assert_eq!(info.counts().answers, 0);
+        assert_eq!(
+            resp.sent.lock().unwrap().len(),
+            1,
+            "must not attempt a second response after a send failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_aaaa_disabled_ipv6_is_authoritative_nodata() {
+        setup_default_crypto_provider();
+        let handler = super::DnsHandler {
+            exchanger: mock_exchanger_never_called(),
+        };
+        let request = make_request(&query_message(
+            "www.example.com.",
+            RecordType::AAAA,
+        ));
+        let mut resp = CaptureResponse::new(false);
+
+        let info = handler.handle(&request, &mut resp).await.unwrap();
+        assert_eq!(info.response_code, ResponseCode::NoError);
+        assert!(info.authoritative);
+        assert_eq!(resp.codes(), vec![(ResponseCode::NoError, false)]);
     }
 }

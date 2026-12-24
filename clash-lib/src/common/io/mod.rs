@@ -98,6 +98,11 @@ static COPY_BUF_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> =
 #[derive(Debug)]
 struct BufferLease {
     buf: Option<Vec<u8>>,
+    /// Requested slice length.  Kept separately so reusing a larger pooled
+    /// buffer never truncates its real length; otherwise a 32 KiB buffer lent
+    /// as 16 KiB would come back as a 16 KiB buffer and could never satisfy a
+    /// later 32 KiB request (it merely retained spare capacity).
+    len: usize,
 }
 
 impl BufferLease {
@@ -106,9 +111,9 @@ impl BufferLease {
             && size <= COPY_BUF_POOL_MAX_POOLED_BYTES
             && let Ok(mut pool) = COPY_BUF_POOL.lock()
         {
-            // Prefer an exact-size buffer, otherwise reuse a larger one (it
-            // is truncated below; all bytes of the returned prefix were
-            // already zero-initialised when the buffer was created).
+            // Prefer an exact-size buffer, otherwise reuse a larger one; the
+            // slice length is reported through `len`, the backing Vec keeps
+            // its full original length.
             let mut exact = None;
             let mut larger: Option<(usize, usize)> = None;
             for (i, buf) in pool.iter().enumerate() {
@@ -124,20 +129,26 @@ impl BufferLease {
                 }
             }
             if let Some(i) = exact.or(larger.map(|(i, _)| i)) {
-                let mut buf = pool.swap_remove(i);
-                buf.truncate(size);
-                return Ok(Self { buf: Some(buf) });
+                let buf = pool.swap_remove(i);
+                return Ok(Self {
+                    buf: Some(buf),
+                    len: size,
+                });
             }
         }
         let mut buf = Vec::new();
         buf.try_reserve(size)
             .map_err(|e| std::io::Error::other(format!("new buffer failed: {e}")))?;
         buf.resize(size, 0);
-        Ok(Self { buf: Some(buf) })
+        Ok(Self {
+            buf: Some(buf),
+            len: size,
+        })
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.buf.as_mut().expect("buffer lease already released")
+        let len = self.len;
+        &mut self.buf.as_mut().expect("buffer lease already released")[..len]
     }
 }
 
@@ -179,25 +190,41 @@ pub struct CopyBuffer {
     /// Bytes transferred since the last cooperative yield. See
     /// [`YIELD_EVERY_BYTES`] for rationale.
     bytes_since_yield: u64,
-    /// When the idle timer was last refreshed due to write progress.
-    last_idle_reset: Option<std::time::Instant>,
+    /// When the idle timer was last refreshed due to read or write progress.
+    last_idle_reset: Option<tokio::time::Instant>,
 }
 
-/// Write progress refreshes the idle timer at most once per
-/// `duration / 4`.  Refreshing on every `poll_write` chunk would churn the
-/// shared timer wheel on every 16 KiB; refreshing only on a fully drained
-/// buffer lets a slow-but-progressing writer exceed the idle timeout and get
-/// killed.  This helper bounds both: progress is always eventually credited,
-/// and timer resets stay rare (at most 4 per timeout period).
+/// Read or write progress refreshes the idle timer at most once per
+/// `duration / 4`.  Refreshing on every chunk would churn the shared timer
+/// wheel on every 16 KiB; refreshing only on a fully drained buffer lets a
+/// slow-but-progressing transfer exceed the idle timeout and get killed.
+/// This helper bounds both: progress is always eventually credited, and timer
+/// resets stay rare (at most 4 per timeout period).
 fn idle_reset_due(
-    last: Option<std::time::Instant>,
-    now: std::time::Instant,
+    last: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
     duration: Duration,
 ) -> bool {
     let interval = duration / 4;
     match last {
         None => true,
         Some(t) => now.saturating_duration_since(t) >= interval,
+    }
+}
+
+/// Credit read/write progress to the shared idle timer when due.
+fn refresh_idle_timer(
+    timeout: &mut Option<&mut Pin<Box<tokio::time::Sleep>>>,
+    duration: Option<Duration>,
+    last: &mut Option<tokio::time::Instant>,
+) {
+    let (Some(timeout), Some(duration)) = (timeout.as_mut(), duration) else {
+        return;
+    };
+    let now = tokio::time::Instant::now();
+    if idle_reset_due(*last, now, duration) {
+        timeout.as_mut().reset(now + duration);
+        *last = Some(now);
     }
 }
 
@@ -282,11 +309,15 @@ impl CopyBuffer {
                 } else {
                     self.pos = 0;
                     self.cap = n;
-                    // The idle timer is reset once below, when the buffer has
-                    // been handed to the writer.  Resetting here as well meant
-                    // two timer-wheel re-insertions per 16 KiB for every
-                    // transfer, which is pure overhead on a single-threaded
-                    // timer wheel shared with DNS and healthchecks.
+                    // Credit read progress as well: a slow writer (e.g. a
+                    // congested upstream) still shows liveness on the read
+                    // side, and the throttled helper keeps timer-wheel churn
+                    // bounded to at most 4 resets per timeout period.
+                    refresh_idle_timer(
+                        &mut idle_timeout,
+                        idle_timeout_duration,
+                        &mut self.last_idle_reset,
+                    );
                 }
             }
 
@@ -319,21 +350,11 @@ impl CopyBuffer {
                     // any write (even a partial one) proves the connection is
                     // alive, and the throttled reset keeps slow-but-draining
                     // transfers from being killed by the idle timeout.
-                    if let (Some(timeout), Some(duration)) =
-                        (idle_timeout.as_mut(), idle_timeout_duration)
-                    {
-                        let now = std::time::Instant::now();
-                        if idle_reset_due(
-                            self.last_idle_reset,
-                            now,
-                            duration,
-                        ) {
-                            timeout
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + duration);
-                            self.last_idle_reset = Some(now);
-                        }
-                    }
+                    refresh_idle_timer(
+                        &mut idle_timeout,
+                        idle_timeout_duration,
+                        &mut self.last_idle_reset,
+                    );
                 }
 
                 if self.bytes_since_yield >= YIELD_EVERY_BYTES {
@@ -804,8 +825,77 @@ mod tests {
     }
 
     #[test]
+    fn test_buffer_lease_larger_reuse_keeps_full_length() {
+        const BIG: usize = 32 * 1024;
+        const SMALL: usize = 16 * 1024;
+        let mut big = BufferLease::acquire(BIG).unwrap();
+        let ptr = big.as_mut_slice().as_ptr();
+        drop(big);
+        // Borrowing the big buffer for a smaller request must not shrink it
+        // permanently.
+        let mut small = BufferLease::acquire(SMALL).unwrap();
+        assert_eq!(small.as_mut_slice().len(), SMALL);
+        drop(small);
+        let mut big2 = BufferLease::acquire(BIG).unwrap();
+        assert_eq!(big2.as_mut_slice().len(), BIG);
+        assert_eq!(
+            big2.as_mut_slice().as_ptr(),
+            ptr,
+            "the same backing allocation should serve the larger request again"
+        );
+        drop(big2);
+    }
+
+    #[tokio::test]
+    async fn test_idle_timer_resets_on_read_progress() {
+        struct PendingWriter;
+        impl AsyncWrite for PendingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut buf = CopyBuffer::new_with_capacity(64).unwrap();
+        let (mut rx, mut tx) = tokio::io::duplex(1024);
+        tx.write_all(b"hello").await.unwrap();
+        let mut timeout: Option<Pin<Box<tokio::time::Sleep>>> =
+            Some(Box::pin(tokio::time::sleep(Duration::from_secs(30))));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut writer = PendingWriter;
+        let res = buf.poll_copy(
+            &mut cx,
+            Pin::new(&mut rx),
+            Pin::new(&mut writer),
+            timeout.as_mut(),
+            Some(Duration::from_secs(30)),
+        );
+        assert!(res.is_pending());
+        assert!(
+            buf.last_idle_reset.is_some(),
+            "read progress must refresh the idle timer"
+        );
+    }
+
+    #[test]
     fn test_idle_reset_due_is_throttled() {
-        let base = std::time::Instant::now();
+        let base = tokio::time::Instant::now();
         let timeout = Duration::from_secs(8);
         // First progress always refreshes.
         assert!(idle_reset_due(None, base, timeout));

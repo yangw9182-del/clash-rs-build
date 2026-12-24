@@ -2,7 +2,7 @@ use super::dns::ThreadSafeDNSResolver;
 use crate::{
     app::net::{DEFAULT_OUTBOUND_INTERFACE, OutboundInterface, SocketMark},
     common::{
-        errors::{IntoIoResultExt as _, new_io_error},
+        errors::new_io_error,
         timed_future::TimedFuture,
         tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
@@ -10,7 +10,6 @@ use crate::{
     proxy::{AnyOutboundHandler, OutboundType},
     session::Session,
 };
-use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -38,6 +37,16 @@ static GLOBAL_TRAFFIC_RATE_BPS: AtomicU64 = AtomicU64::new(0);
 pub fn get_global_traffic_rate() -> u64 {
     GLOBAL_TRAFFIC_RATE_BPS.load(Ordering::Relaxed)
 }
+/// Aborts the spawned hyper connection task when dropped, so a timed-out or
+/// early-returning url test does not leak a background task.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub fn set_global_traffic_rate(upload: u64, download: u64) {
     GLOBAL_TRAFFIC_RATE_BPS.store(upload + download, Ordering::Relaxed);
 }
@@ -978,6 +987,9 @@ impl ProxyManager {
         let dns_resolver = self.dns_resolver.clone();
         let tester = async move {
             let name = name_clone;
+            // One shared deadline across DNS/connect/TLS/HTTP stages, so a
+            // dead node cannot consume `timeout` once per stage (~4x total).
+            let deadline = tokio::time::Instant::now() + timeout;
 
             let uri = url
                 .parse::<http::Uri>()
@@ -1009,15 +1021,14 @@ impl ProxyManager {
                 ..Default::default()
             };
 
-            let (stream, connect_delay) = tokio::time::timeout(
-                timeout,
+            let (stream, connect_delay) = tokio::time::timeout_at(
+                deadline,
                 TimedFuture::new(
                     outbound.connect_stream(&sess, dns_resolver.clone()),
                 ),
             )
             .await
-            .context("URL test timeout")
-            .into_io()?;
+            .map_err(|_| new_io_error("URL test timeout"))?;
 
             let stream = match stream {
                 Ok(s) => s,
@@ -1053,11 +1064,15 @@ impl ProxyManager {
             };
 
             let mut tls_handshake_delay = None;
+            // Keeps the hyper connection driver alive until the whole probe
+            // ends; dropping it earlier (e.g. at the end of a match arm) aborts
+            // the driver and fails the in-flight request with "canceled".
+            let _conn_guard: AbortOnDrop;
             let mut sender = match uri.scheme() {
                 Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
                     let io = TokioIo::new(stream);
-                    let (sender, conn) = tokio::time::timeout(
-                        timeout,
+                    let (sender, conn) = tokio::time::timeout_at(
+                        deadline,
                         hyper::client::conn::http1::handshake(io),
                     )
                     .await
@@ -1066,11 +1081,13 @@ impl ProxyManager {
                         new_io_error(format!("failed to handshake: {e}"))
                     })?;
 
-                    tokio::task::spawn(async move {
-                        if let Err(err) = conn.await {
-                            warn!("HTTP connection error: {}", err);
-                        }
-                    });
+                    _conn_guard = AbortOnDrop(tokio::task::spawn(
+                        async move {
+                            if let Err(err) = conn.await {
+                                warn!("HTTP connection error: {}", err);
+                            }
+                        },
+                    ));
 
                     sender
                 }
@@ -1097,21 +1114,22 @@ impl ProxyManager {
                         tokio_rustls::TlsConnector::from(Arc::new(tls_config))
                     });
 
-                    let (stream, delay) = tokio::time::timeout(
-                        timeout,
+                    let (stream, delay) = tokio::time::timeout_at(
+                        deadline,
                         TimedFuture::new(connector.connect(
                             host.try_into().map_err(new_io_error)?,
                             stream,
                         )),
                     )
-                    .await?;
+                    .await
+                    .map_err(|_| new_io_error("TLS handshake timed out"))?;
 
                     let stream = stream?;
 
                     let io = TokioIo::new(stream);
 
-                    let (sender, conn) = tokio::time::timeout(
-                        timeout,
+                    let (sender, conn) = tokio::time::timeout_at(
+                        deadline,
                         hyper::client::conn::http1::handshake(io),
                     )
                     .await
@@ -1120,11 +1138,13 @@ impl ProxyManager {
                         new_io_error(format!("failed to handshake: {e}"))
                     })?;
 
-                    tokio::task::spawn(async move {
-                        if let Err(err) = conn.await {
-                            warn!("HTTP connection error: {}", err);
-                        }
-                    });
+                    _conn_guard = AbortOnDrop(tokio::task::spawn(
+                        async move {
+                            if let Err(err) = conn.await {
+                                warn!("HTTP connection error: {}", err);
+                            }
+                        },
+                    ));
 
                     tls_handshake_delay = Some(delay);
 
@@ -1137,7 +1157,6 @@ impl ProxyManager {
                 }
             };
 
-            let deadline = tokio::time::Instant::now() + timeout;
             let (first, first_delay) = tokio::time::timeout_at(
                 deadline,
                 TimedFuture::new(Box::pin(sender.send_request(request()?))),
@@ -1447,7 +1466,12 @@ mod tests {
                 "http://www.gstatic.com/generate_204",
                 Some(Duration::from_secs(3)),
             )
-            .map_err(|x| assert!(x.to_string().contains("timeout")))
+            .map_err(|x| {
+                assert!(
+                    x.to_string().contains("timeout"),
+                    "expected a timeout error, got: {x}"
+                )
+            })
             .await;
 
         assert!(result.is_err());

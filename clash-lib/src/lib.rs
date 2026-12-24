@@ -346,6 +346,9 @@ pub fn setup_default_crypto_provider() {
             }
             _ = provider.install_default();
         }
+        // Fix the shared verifier/algorithms pair from the provider installed
+        // above instead of letting the first TLS config race the install.
+        crate::common::tls::init_global_pki();
     });
 }
 

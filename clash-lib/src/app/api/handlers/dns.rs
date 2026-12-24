@@ -53,11 +53,16 @@ pub fn routes(
 /// trusting this alone.
 async fn fakeip_hits(State(state): State<DNSState>) -> impl IntoResponse {
     let resolver = state.resolver();
+    if let crate::app::dns::ResolverKind::System = resolver.kind() {
+        return (StatusCode::BAD_REQUEST, "Clash resolver is not enabled.")
+            .into_response();
+    }
     let mut hits = resolver.fake_ip_filter_hits();
     hits.sort_unstable_by(|a, b| a.pattern.cmp(&b.pattern));
     Json(serde_json::json!({
         "day": crate::app::dns::fakeip_day_number(),
         "count": hits.len(),
+        "exotic_matches": resolver.fake_ip_filter_exotic_matches(),
         "hits": hits
             .into_iter()
             .map(|h| serde_json::json!({ "pattern": h.pattern, "day": h.day }))

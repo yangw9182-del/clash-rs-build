@@ -23,7 +23,6 @@ pub struct Opts {
 #[async_trait]
 pub trait Store: Sync + Send {
     async fn get_by_host(&mut self, host: &str) -> Option<net::IpAddr>;
-    async fn pub_by_host(&mut self, host: &str, ip: net::IpAddr);
     async fn get_by_ip(&mut self, ip: net::IpAddr) -> Option<String>;
     async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str);
     async fn del_by_ip(&mut self, ip: net::IpAddr);
@@ -35,10 +34,11 @@ pub trait Store: Sync + Send {
 pub type ThreadSafeFakeDns = Arc<RwLock<FakeDns>>;
 
 /// Allocatable IPv4 bounds `(min, max)` of the pool served by [`FakeDns`]
-/// for `ipnet`.  The network address and the gateway (`network + 1`) are
-/// never handed out, so callers checking "is this a stale allocation" must
-/// not treat them as pool members.  Returns `None` when the subnet is too
-/// small to hold two usable addresses.
+/// for `ipnet`.  The network address, the gateway (`network + 1`) and the
+/// subnet's directed broadcast address are never handed out, so callers
+/// checking "is this a stale allocation" must not treat them as pool
+/// members.  Returns `None` when the subnet is too small to hold at least
+/// one usable address (`/31` and shorter are rejected).
 pub fn pool_bounds(
     ipnet: ipnet::IpNet,
 ) -> Option<(net::Ipv4Addr, net::Ipv4Addr)> {
@@ -50,7 +50,7 @@ pub fn pool_bounds(
     if host_bits < 2 {
         return None;
     }
-    let total = (1u64 << host_bits) - 2;
+    let total = (1u64 << host_bits) - 3;
     let min = u32::from(network) as u64 + 2;
     let max = min + total - 1;
     if max > u32::MAX as u64 {
@@ -91,17 +91,15 @@ pub struct FakeDns {
 
 impl FakeDns {
     pub fn new(opt: Opts) -> Result<Self, Error> {
-        let ip = match opt.ipnet.network() {
-            net::IpAddr::V4(ip) => ip,
-            _ => unreachable!("fakeip range must be valid ipv4 subnet"),
+        let Some((min_ip, max_ip)) = pool_bounds(opt.ipnet) else {
+            return Err(Error::InvalidConfig(format!(
+                "fakeip range {} is not a usable IPv4 subnet",
+                opt.ipnet
+            )));
         };
-        let min = Self::ip_to_uint(&ip) + 2;
-        let prefix_len = opt.ipnet.prefix_len();
-        let max_prefix_len = opt.ipnet.max_prefix_len();
-        debug_assert_eq!(max_prefix_len, 32, "v4 subnet");
-        let total = (1 << (max_prefix_len - prefix_len)) - 2;
-
-        let max = min + total - 1;
+        let min = Self::ip_to_uint(&min_ip);
+        let max = Self::ip_to_uint(&max_ip);
+        let total = max - min + 1;
 
         Ok(Self {
             max,
@@ -119,9 +117,8 @@ impl FakeDns {
             return ip;
         }
 
-        let ip = self.get(host).await;
-        self.store.pub_by_host(host, ip).await;
-        ip
+        // `get` already writes both directions through `put_by_ip`.
+        self.get(host).await
     }
 
     pub async fn reverse_lookup(&mut self, ip: net::IpAddr) -> Option<String> {
@@ -170,12 +167,13 @@ impl FakeDns {
     /// server, but the reverse lookup will miss.  Dialing such an address
     /// only burns the 10s connect timeout before the client retries.
     ///
-    /// The limited broadcast and multicast are excluded so they are not
-    /// mistaken for a stale allocation and silently dropped.  A directed
-    /// broadcast of a sub-network inside the pool (e.g. 198.18.0.255) cannot
-    /// be told apart from a plain address here, so it is treated as a stale
-    /// allocation — dropping it is still correct, since nothing real lives
-    /// there.
+    /// The limited broadcast and multicast are excluded, and the bounds come
+    /// from [`pool_bounds`]: the network address, gateway and the pool's own
+    /// directed broadcast (e.g. `198.18.255.255` for `198.18.0.0/16`) are
+    /// never part of the pool.  A broadcast of a sub-network *inside* the
+    /// pool (e.g. `198.18.0.255` inside a `/16`) cannot be told apart from a
+    /// plain address here and still falls within `min..=max`; dropping it is
+    /// still correct, since nothing real lives there.
     pub fn range_contains(&self, ip: net::IpAddr) -> bool {
         let net::IpAddr::V4(v4) = ip else {
             return false;
@@ -183,7 +181,8 @@ impl FakeDns {
         if v4.is_broadcast() || v4.is_multicast() {
             return false;
         }
-        self.ipnet.contains(&ip)
+        let v4u = u32::from(v4);
+        (self.min..=self.max).contains(&v4u)
     }
 
     pub async fn is_fake_ip(&mut self, ip: net::IpAddr) -> bool {
@@ -298,9 +297,10 @@ mod tests {
         let foo = pool.lookup("foo.com").await;
         let bar = pool.lookup("bar.com").await;
 
-        // Fill all 6 IPs in the /29 pool (min=192.168.0.2, max=192.168.0.7).
-        // foo and bar already use 2, so 4 more are needed to fill the pool.
-        for i in 0..4 {
+        // Fill all 5 IPs in the /29 pool (min=192.168.0.2, max=192.168.0.6;
+        // the directed broadcast .7 is excluded).  foo and bar already use 2,
+        // so 3 more are needed to fill the pool.
+        for i in 0..3 {
             pool.lookup(&format!("{}.com", i)).await;
         }
 
@@ -443,10 +443,17 @@ mod tests {
         assert!(pool.range_contains(allocated));
         // Out-of-range addresses stay ordinary.
         assert!(!pool.range_contains("1.1.1.1".parse().unwrap()));
-        // A directed broadcast inside the pool is indistinguishable from a
-        // normal address, so it counts as in-range and gets dropped — which is
-        // still the right outcome for an address nothing can live at.
+        // A directed broadcast of a sub-network inside the pool is
+        // indistinguishable from a normal address, so it counts as in-range
+        // and gets dropped — which is still the right outcome for an address
+        // nothing can live at.
         assert!(pool.range_contains(directed_broadcast));
+        // The network address, gateway and the pool's own directed broadcast
+        // are outside the pool bounds entirely.
+        assert!(!pool.range_contains("198.18.0.0".parse().unwrap()));
+        assert!(!pool.range_contains("198.18.0.1".parse().unwrap()));
+        assert!(!pool.range_contains("198.18.255.255".parse().unwrap()));
+        assert!(pool.range_contains("198.18.255.254".parse().unwrap()));
         // Limited broadcast / multicast are not stale allocations.
         assert!(!pool.range_contains(multicast));
         assert!(!pool.range_contains(global_broadcast));
@@ -483,25 +490,52 @@ mod tests {
         let bounds = |s: &str| {
             super::pool_bounds(s.parse::<ipnet::IpNet>().unwrap())
         };
-        // /24: skip the network (.0) and gateway (.1); last host is .255.
+        // /24: skip the network (.0), gateway (.1) and directed broadcast
+        // (.255); last usable host is .254.
         assert_eq!(
             bounds("192.168.10.0/24"),
             Some((
                 "192.168.10.2".parse::<net::Ipv4Addr>().unwrap(),
-                "192.168.10.255".parse::<net::Ipv4Addr>().unwrap()
+                "192.168.10.254".parse::<net::Ipv4Addr>().unwrap()
             ))
         );
-        // /16: min 198.18.0.2, max 198.18.255.255.
+        // /16: min 198.18.0.2, max 198.18.255.254 (.255.255 is broadcast).
         assert_eq!(
             bounds("198.18.0.0/16"),
             Some((
                 "198.18.0.2".parse::<net::Ipv4Addr>().unwrap(),
-                "198.18.255.255".parse::<net::Ipv4Addr>().unwrap()
+                "198.18.255.254".parse::<net::Ipv4Addr>().unwrap()
             ))
         );
-        // Prefixes with fewer than 2 host bits have no usable pool.
+        // /29: usable .2..=.6 (5 addresses).
+        assert_eq!(
+            bounds("192.168.0.0/29"),
+            Some((
+                "192.168.0.2".parse::<net::Ipv4Addr>().unwrap(),
+                "192.168.0.6".parse::<net::Ipv4Addr>().unwrap()
+            ))
+        );
+        // /30: only one usable address, .2.
+        assert_eq!(
+            bounds("192.168.0.0/30"),
+            Some((
+                "192.168.0.2".parse::<net::Ipv4Addr>().unwrap(),
+                "192.168.0.2".parse::<net::Ipv4Addr>().unwrap()
+            ))
+        );
+        // Prefixes with fewer than 2 host bits have no usable pool, and a
+        // pool that would cross the end of IPv4 space is rejected.
         assert_eq!(bounds("192.168.0.0/31"), None);
         assert_eq!(bounds("192.168.0.0/32"), None);
+        // /0 spans the whole IPv4 space: .0.0.2 .. 255.255.255.254.
+        assert_eq!(
+            bounds("0.0.0.0/0"),
+            Some((
+                "0.0.0.2".parse::<net::Ipv4Addr>().unwrap(),
+                "255.255.255.254".parse::<net::Ipv4Addr>().unwrap()
+            ))
+        );
+        assert_eq!(bounds("::/64"), None);
 
         let reserved = |s: &str| {
             super::is_reserved_pool(s.parse::<ipnet::IpNet>().unwrap())
@@ -516,5 +550,26 @@ mod tests {
         assert!(!reserved("198.18.0.0/14"));
         assert!(!reserved("10.0.0.0/8"));
         assert!(!reserved("192.168.1.0/24"));
+    }
+
+    #[test]
+    fn fake_dns_new_rejects_unusable_ranges() {
+        for range in ["192.168.0.0/31", "192.168.0.0/32", "2001:db8::/64"] {
+            let ipnet = range.parse::<ipnet::IpNet>().unwrap();
+            let res = FakeDns::new(Opts {
+                ipnet,
+                skipped_hostnames: None,
+                store: Box::new(InMemStore::new(10)),
+            });
+            assert!(res.is_err(), "{range} must be rejected");
+        }
+        // A /30 still has exactly one usable address.
+        let ipnet = "192.168.0.0/30".parse::<ipnet::IpNet>().unwrap();
+        assert!(FakeDns::new(Opts {
+            ipnet,
+            skipped_hostnames: None,
+            store: Box::new(InMemStore::new(10)),
+        })
+        .is_ok());
     }
 }

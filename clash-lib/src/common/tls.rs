@@ -5,7 +5,7 @@ use rustls::{
 };
 use tracing::warn;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 pub static GLOBAL_ROOT_STORE: LazyLock<Arc<RootCertStore>> =
     LazyLock::new(global_root_store);
@@ -15,38 +15,58 @@ fn global_root_store() -> Arc<RootCertStore> {
     Arc::new(root_store)
 }
 
-/// Shared webpki verifier built once from the global root store instead of
-/// being rebuilt for every TLS client configuration.
-static GLOBAL_PKI_VERIFIER: LazyLock<Arc<WebPkiServerVerifier>> =
-    LazyLock::new(|| {
-        WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-            .build()
-            .unwrap()
-    });
+/// Shared webpki verifier together with the signature verification algorithms
+/// of the *same* crypto provider.  Previously the verifier and algorithm list
+/// were two independent `LazyLock`s, so if the first TLS config was built
+/// before `setup_default_crypto_provider()` finished, the two could observe
+/// different providers (e.g. ring vs aws-lc-rs).
+struct GlobalPki {
+    verifier: Arc<WebPkiServerVerifier>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
 
-/// Signature verification algorithms of the active rustls crypto provider,
-/// resolved once instead of on every verifier construction.
-static GLOBAL_SUPPORTED_ALGORITHMS: LazyLock<rustls::crypto::WebPkiSupportedAlgorithms> =
-    LazyLock::new(|| {
-        rustls::crypto::CryptoProvider::get_default()
-            .map(|p| p.signature_verification_algorithms)
-            .unwrap_or_else(|| {
-                #[cfg(feature = "ring")]
-                {
-                    rustls::crypto::ring::default_provider()
-                        .signature_verification_algorithms
-                }
-                #[cfg(not(feature = "ring"))]
-                {
-                    rustls::crypto::aws_lc_rs::default_provider()
-                        .signature_verification_algorithms
-                }
-            })
-    });
+static GLOBAL_PKI: OnceLock<GlobalPki> = OnceLock::new();
+
+fn active_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(p) = rustls::crypto::CryptoProvider::get_default() {
+        return Arc::clone(p);
+    }
+    #[cfg(feature = "ring")]
+    {
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+    #[cfg(not(feature = "ring"))]
+    {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+}
+
+fn global_pki() -> &'static GlobalPki {
+    GLOBAL_PKI.get_or_init(|| {
+        let provider = active_crypto_provider();
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            GLOBAL_ROOT_STORE.clone(),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        GlobalPki {
+            verifier,
+            algorithms: provider.signature_verification_algorithms,
+        }
+    })
+}
+
+/// Eagerly initialise the shared verifier from the already-installed default
+/// crypto provider.  Called by `setup_default_crypto_provider()` so the pair
+/// (verifier, supported algorithms) is fixed right after provider install.
+pub fn init_global_pki() {
+    let _ = global_pki();
+}
 
 /// Copy of the shared webpki verifier (cheap `Arc` clone).
 fn global_pki_verifier() -> Arc<WebPkiServerVerifier> {
-    Arc::clone(&GLOBAL_PKI_VERIFIER)
+    Arc::clone(&global_pki().verifier)
 }
 
 pub(crate) fn is_inline_pem(value: &str) -> bool {
@@ -227,7 +247,7 @@ impl DefaultTlsVerifier {
             fingerprint: fingerprint.as_deref().map(normalize_fingerprint),
             skip,
             pki: global_pki_verifier(),
-            supported: &GLOBAL_SUPPORTED_ALGORITHMS,
+            supported: &global_pki().algorithms,
         }
     }
 }

@@ -537,14 +537,37 @@ impl Handler {
     /// Wraps a raw dialed TCP stream in the configured TLS / transport layers
     /// (without the AnyTLS handshake).
     async fn wrap_transport(&self, s: AnyStream) -> io::Result<AnyStream> {
+        // TLS and transport (WebSocket/gRPC/...) handshakes have no built-in
+        // deadline on a black-holed peer; bound each stage so a single stuck
+        // handshake cannot pin a connection task forever.
         let s = if let Some(tls_client) = self.opts.tls.as_ref() {
-            tls_client.wrap(s).await?
+            tokio::time::timeout(
+                session::SESSION_SEND_TIMEOUT,
+                tls_client.wrap(s),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "anytls tls wrap timed out",
+                )
+            })??
         } else {
             s
         };
 
         if let Some(transport) = self.opts.transport.as_ref() {
-            transport.wrap(s).await
+            tokio::time::timeout(
+                session::SESSION_SEND_TIMEOUT,
+                transport.wrap(s),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "anytls transport wrap timed out",
+                )
+            })?
         } else {
             Ok(s)
         }
@@ -572,6 +595,10 @@ impl Handler {
             match idle.open_stream(sess).await {
                 Ok(stream) => return Ok(Box::new(stream)),
                 Err(err) => {
+                    // `open_stream` closes the session on send failure, but
+                    // close defensively here too: an idle session that just
+                    // failed must never be retried or returned to the pool.
+                    idle.close_from_pool();
                     debug!(
                         "anytls {}: idle session unusable: {}",
                         self.opts.name, err

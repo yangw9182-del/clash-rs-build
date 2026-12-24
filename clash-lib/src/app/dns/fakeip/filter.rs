@@ -91,6 +91,10 @@ pub struct FilterSet {
     exotic: Option<trie::StringTrie<bool>>,
     exotic_count: usize,
     matched: AtomicU64,
+    /// Exotic patterns cannot name the specific pattern that matched, so
+    /// instead of logging hosts (unbounded) we count how many skip decisions
+    /// landed in the exotic bucket.  Surfaced via `/dns/fakeip/hits`.
+    exotic_matched: AtomicU64,
     /// `bucket -> (pattern key -> last hit day)`.  Only patterns that have
     /// actually matched since startup appear here, so the footprint is bounded
     /// by *used* entries (hundreds), not by the whole 6115-pattern corpus.
@@ -133,6 +137,7 @@ impl FilterSet {
             exotic: None,
             exotic_count: 0,
             matched: AtomicU64::new(0),
+            exotic_matched: AtomicU64::new(0),
             hits: std::sync::Mutex::new(HitMap::default()),
         };
 
@@ -222,6 +227,9 @@ impl FilterSet {
 
         if let Some(hit) = self.matches_lowered(host) {
             self.matched.fetch_add(1, Ordering::Relaxed);
+            if hit.bucket == Bucket::Exotic {
+                self.exotic_matched.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(key) = hit.key {
                 self.record_hit(hit.bucket, key);
             }
@@ -322,8 +330,8 @@ impl FilterSet {
             // `key: None` on purpose.  The trie cannot hand back which pattern
             // matched, and an exotic pattern like `+.stun.*.*` matches unbounded
             // distinct hosts — recording each one would turn the tracker into an
-            // unbounded host log.  Exotic patterns are glob infrastructure and
-            // never age out anyway, so there is nothing to track.
+            // unbounded host log.  Instead `matches` bumps `exotic_matched` so
+            // `/dns/fakeip/hits` can still report that exotic patterns are live.
             return Some(Hit {
                 bucket: Bucket::Exotic,
                 key: None,
@@ -331,6 +339,11 @@ impl FilterSet {
         }
 
         None
+    }
+
+    /// How many skip decisions matched an exotic (glob/trie) pattern.
+    pub fn exotic_matches(&self) -> u64 {
+        self.exotic_matched.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> Stats {
@@ -670,5 +683,16 @@ mod tests {
         // Matching still works past the cap; only tracking is refused.
         assert_eq!(f.hits().len(), super::HITS_CAP);
         assert_eq!(f.stats().matched, (super::HITS_CAP + 5) as u64);
+    }
+
+    #[test]
+    fn exotic_matches_counter_advances_without_tracking_hosts() {
+        let f = FilterSet::from_patterns(["+.stun.*.*"]).unwrap();
+        assert_eq!(f.exotic_matches(), 0);
+        assert!(f.matches("foo.stun.example.com"));
+        assert!(f.matches("bar.stun.other.net"));
+        assert_eq!(f.exotic_matches(), 2);
+        assert_eq!(f.stats().matched, 2);
+        assert!(f.hits().is_empty(), "exotic hosts must not be logged");
     }
 }
