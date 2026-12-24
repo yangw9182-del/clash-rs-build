@@ -195,6 +195,25 @@ const DEFAULT_ADAPTIVE_ROUNDS_THRESHOLD: u32 = 12;
 const DEFAULT_ADAPTIVE_DIFF_THRESHOLD_MS: u64 = 20;
 const DEFAULT_ADAPTIVE_LOW_TOLERANCE: u16 = 20;
 const DEFAULT_TRAFFIC_SKIP_KIBPS: u64 = 250;
+/// Ceiling applied to `CLASH_RS_ADAPTIVE_ROUNDS` so a malformed huge value
+/// cannot size the delay-diff ring buffer to gigabytes on a router.
+const MAX_ADAPTIVE_ROUNDS_THRESHOLD: u32 = 10_000;
+/// Preallocation ceiling for the delay-diff deque (it grows on demand).
+const ADAPTIVE_DEQUE_PREALLOC: usize = 1024;
+
+/// Parses `CLASH_RS_ADAPTIVE_ROUNDS`: missing or unparsable -> default,
+/// `0` kept (disables downgrade), values above the ceiling are clamped.
+fn parse_adaptive_rounds(v: Option<&str>) -> u32 {
+    v.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|n| n.min(MAX_ADAPTIVE_ROUNDS_THRESHOLD as u64) as u32)
+        .unwrap_or(DEFAULT_ADAPTIVE_ROUNDS_THRESHOLD)
+}
+
+/// Whether the current traffic rate exceeds the configured skip threshold.
+/// A threshold of `0` disables the skip.
+fn traffic_skip_exceeds(threshold_bps: u64, rate_bps: u64) -> bool {
+    threshold_bps > 0 && rate_bps > threshold_bps
+}
 
 /// Tunables for the "N quiet rounds → tighten tolerance" heuristic and for the
 /// high-traffic switch skip.
@@ -232,10 +251,9 @@ impl AdaptiveConfig {
     /// unparsable values fall back to the default, and `0` is a meaningful
     /// "off" switch where documented (not an ignored value).
     fn from_env() -> Self {
-        let rounds_threshold = std::env::var("CLASH_RS_ADAPTIVE_ROUNDS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_ADAPTIVE_ROUNDS_THRESHOLD);
+        let rounds_env = std::env::var("CLASH_RS_ADAPTIVE_ROUNDS").ok();
+        let rounds_threshold =
+            parse_adaptive_rounds(rounds_env.as_deref());
         let diff_threshold_ms = std::env::var("CLASH_RS_ADAPTIVE_DIFF_MS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -287,7 +305,7 @@ fn adaptive_config() -> &'static AdaptiveConfig {
 /// the same predicate the scan uses.
 fn traffic_skip_active() -> bool {
     let threshold = adaptive_config().traffic_skip_bps;
-    threshold > 0 && get_global_traffic_rate() > threshold
+    traffic_skip_exceeds(threshold, get_global_traffic_rate())
 }
 
 // ============================================================================
@@ -322,7 +340,7 @@ impl AdaptiveState {
         Self {
             rounds_since_switch: 0,
             delay_diffs: VecDeque::with_capacity(
-                cfg.rounds_threshold.max(1) as usize,
+                (cfg.rounds_threshold as usize).clamp(1, ADAPTIVE_DEQUE_PREALLOC),
             ),
             current_tolerance: base_tolerance,
             last_seen_round: 0,
@@ -690,6 +708,11 @@ impl Handler {
                 return Some(proxy.clone());
             } else {
                 *lock = None;
+                // Invalidate the fast-path cache while the lock guard is still
+                // held, before publishing the cleared mirror, so a concurrent
+                // fastest() cannot pair the cleared lock with a cached locked
+                // decision.
+                self.invalidate_fast_path();
                 self.has_manual_lock.store(false, Ordering::SeqCst);
                 warn!(
                     locked_name = locked_name,
@@ -1086,13 +1109,13 @@ impl GroupProxyAPIResponse for Handler {
         if let Ok(mut lock) = self.manual_lock.lock()
             && let Some(locked) = lock.take()
         {
+            self.invalidate_fast_path();
             self.has_manual_lock.store(false, Ordering::SeqCst);
             warn!(node = locked, "force_fastest: manual lock cleared, resuming auto mode");
         }
         self.force_switch.store(true, Ordering::Relaxed);
-        // The next fastest() must rescan; force_switch alone already bypasses
-        // the cache, and invalidating here keeps a concurrent hit from racing
-        // us between the flag store and its own read.
+        // force_switch alone bypasses the cache; invalidating here keeps a
+        // concurrent hit from racing us between the flag store and its read.
         self.invalidate_fast_path();
         warn!("force_fastest: flag set, will switch on next fastest() call");
     }
@@ -1120,10 +1143,10 @@ impl SelectorControl for Handler {
         {
             if let Ok(mut lock) = self.manual_lock.lock() {
                 *lock = None;
+                self.invalidate_fast_path();
                 self.has_manual_lock.store(false, Ordering::SeqCst);
                 warn!("manual_lock: cleared, resuming auto mode");
                 drop(lock);
-                self.invalidate_fast_path();
                 return Ok(());
             } else {
                 return Err(Error::Operation("manual_lock poisoned".to_string()));
@@ -1135,12 +1158,12 @@ impl SelectorControl for Handler {
         {
             if let Ok(mut lock) = self.manual_lock.lock() {
                 *lock = Some(proxy.name().to_string());
+                self.invalidate_fast_path();
                 self.has_manual_lock.store(true, Ordering::SeqCst);
                 self.fastest_proxy_index
                     .store(idx as u16, Ordering::Relaxed);
                 warn!(node = name, "manual_lock: locked to node");
                 drop(lock);
-                self.invalidate_fast_path();
                 Ok(())
             } else {
                 Err(Error::Operation("manual_lock poisoned".to_string()))
@@ -1571,5 +1594,37 @@ mod tests {
         assert_eq!(b.failures_threshold, 3);
         assert_eq!(b.cooldown, std::time::Duration::from_secs(30));
         assert_eq!(b.expiry, std::time::Duration::from_secs(60));
+        // Threshold 0 must never skip regardless of the measured rate.
+        assert!(!super::traffic_skip_exceeds(0, 1024 * 1024));
+        // Non-zero threshold skips only strictly above it.
+        assert!(super::traffic_skip_exceeds(1024, 2048));
+        assert!(!super::traffic_skip_exceeds(1024, 1024));
+        assert!(!super::traffic_skip_exceeds(1024, 0));
+    }
+
+    #[test]
+    fn test_parse_adaptive_rounds() {
+        assert_eq!(super::parse_adaptive_rounds(None), 12);
+        assert_eq!(super::parse_adaptive_rounds(Some("")), 12);
+        assert_eq!(super::parse_adaptive_rounds(Some("bad")), 12);
+        assert_eq!(super::parse_adaptive_rounds(Some("-3")), 12);
+        assert_eq!(super::parse_adaptive_rounds(Some("0")), 0);
+        assert_eq!(super::parse_adaptive_rounds(Some("7")), 7);
+        assert_eq!(super::parse_adaptive_rounds(Some(" 9 ")), 9);
+        // Huge values are clamped to the ceiling so the deque stays tiny.
+        assert_eq!(
+            super::parse_adaptive_rounds(Some("1000000000")),
+            super::MAX_ADAPTIVE_ROUNDS_THRESHOLD
+        );
+        let st = super::AdaptiveState::with_config(
+            50,
+            super::AdaptiveConfig {
+                rounds_threshold: 1_000_000,
+                diff_threshold_ms: 20,
+                low_tolerance: 20,
+                traffic_skip_bps: 250 * 1024,
+            },
+        );
+        assert!(st.delay_diffs.capacity() <= super::ADAPTIVE_DEQUE_PREALLOC);
     }
 }

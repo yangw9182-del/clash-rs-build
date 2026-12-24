@@ -708,7 +708,7 @@ async fn dns_stream_builder(
                     rule_dispatch.clone(),
                 ),
             )
-            .with_timeout(Some(Duration::from_secs(5)))
+            .with_timeout(Some(DNS_REQUEST_TIMEOUT))
             .build();
 
             let (x, y) = client::Client::<DnsRuntimeProvider>::from_sender(stream);
@@ -718,7 +718,7 @@ async fn dns_stream_builder(
             let (stream_future, sender) = TcpClientStream::new(
                 *addr,
                 None,
-                Some(Duration::from_secs(5)),
+                Some(DNS_REQUEST_TIMEOUT),
                 DnsRuntimeProvider::new(
                     proxy.clone(),
                     dns_resolver,
@@ -765,7 +765,7 @@ async fn dns_stream_builder(
             let (x, y) = client::Client::<DnsRuntimeProvider>::with_timeout(
                 stream,
                 sender,
-                Duration::from_secs(5),
+                DNS_REQUEST_TIMEOUT,
             );
             Ok((x, tokio::spawn(y)))
         }

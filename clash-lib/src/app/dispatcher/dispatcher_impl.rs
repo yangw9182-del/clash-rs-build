@@ -653,16 +653,25 @@ async fn reverse_lookup(
                             }
                         },
                         None => {
-                            // Expected for a stale/evicted mapping, so this
-                            // is a warning with context rather than an error
-                            // with none: the client is told to try again.
-                            warn!(
-                                "stale fake ip {}:{} has no mapping left, \
-                                 dropping so the client retries DNS",
-                                ip,
-                                socket_addr.port()
-                            );
-                            return None;
+                            if !resolver.fake_ip_range_reserved() {
+                                // A user-configured pool that overlaps real
+                                // LAN/private space: an unmapped address may
+                                // be a legitimate literal destination, so let
+                                // the normal literal-IP path handle it.
+                                (*socket_addr).into()
+                            } else {
+                                // Expected for a stale/evicted mapping, so
+                                // this is a warning with context rather than
+                                // an error with none: the client is told to
+                                // try again.
+                                warn!(
+                                    "stale fake ip {}:{} has no mapping left, \
+                                     dropping so the client retries DNS",
+                                    ip,
+                                    socket_addr.port()
+                                );
+                                return None;
+                            }
                         }
                     }
                 } else {

@@ -70,9 +70,13 @@ pub struct EnhancedResolver {
     proxy_server_domains: Option<trie::StringTrie<bool>>,
 
     fake_dns: Option<ThreadSafeFakeDns>,
-    /// Pool range for fake-IP mode, kept lock-free for the dispatcher's
-    /// stale-allocation check.  `None` when fake-IP is disabled.
-    fake_ip_range: Option<ipnet::IpNet>,
+    /// Allocatable bounds of the fake-IP pool, kept lock-free for the
+    /// dispatcher's stale-allocation check.  `None` when fake-IP is disabled.
+    /// The network address and gateway are outside these bounds.
+    fake_ip_pool: Option<(net::Ipv4Addr, net::Ipv4Addr)>,
+    /// Whether the pool lies inside `198.18.0.0/15` (no real destination can
+    /// be inside it, so stale allocations may be dropped immediately).
+    fake_ip_range_reserved: bool,
     /// Shared handle to the fake-IP skip filter built alongside `fake_dns`.
     /// Immutable after construction, so stats need no lock.
     fake_ip_filter: Option<Arc<fakeip::FilterSet>>,
@@ -121,7 +125,8 @@ impl EnhancedResolver {
             proxy_server_domains: None,
 
             fake_dns: None,
-            fake_ip_range: None,
+            fake_ip_pool: None,
+            fake_ip_range_reserved: false,
             fake_ip_filter: None,
 
             reverse_lookup_cache: None,
@@ -182,7 +187,8 @@ impl EnhancedResolver {
             proxy_server_domains: None,
 
             fake_dns: None,
-            fake_ip_range: None,
+            fake_ip_pool: None,
+            fake_ip_range_reserved: false,
             fake_ip_filter: None,
 
             reverse_lookup_cache: None,
@@ -351,11 +357,13 @@ impl EnhancedResolver {
             },
 
             fake_ip_filter,
-            fake_ip_range: if matches!(cfg.enhance_mode, DNSMode::FakeIp) {
-                Some(cfg.fake_ip_range)
+            fake_ip_pool: if matches!(cfg.enhance_mode, DNSMode::FakeIp) {
+                fakeip::pool_bounds(cfg.fake_ip_range)
             } else {
                 None
             },
+            fake_ip_range_reserved: matches!(cfg.enhance_mode, DNSMode::FakeIp)
+                && fakeip::is_reserved_pool(cfg.fake_ip_range),
 
             proxy_resolver,
             proxy_server_domains: proxy_server_domains_trie,
@@ -434,7 +442,16 @@ impl EnhancedResolver {
         m.metadata.recursion_desired = true;
 
         let result = self.exchange(&m).await?;
-        Ok(EnhancedResolver::ip_list_of_message(&result))
+        // Only NOERROR and NXDOMAIN are authoritative negative answers.  An
+        // upstream SERVFAIL/REFUSED (which `batch_exchange` may return as the
+        // first Ok response) must surface as an error so the client gets
+        // SERVFAIL and retries, instead of being cached as NXDOMAIN.
+        match result.metadata.response_code {
+            op::ResponseCode::NoError | op::ResponseCode::NXDomain => {
+                Ok(EnhancedResolver::ip_list_of_message(&result))
+            }
+            code => Err(anyhow!("DNS upstream error: {:?}", code)),
+        }
     }
 
     #[instrument(skip_all, level = "trace")]
@@ -853,11 +870,11 @@ impl ClashResolver for EnhancedResolver {
     }
 
     fn fake_ip_in_range(&self, ip: std::net::IpAddr) -> bool {
-        // The pool range is fixed for the lifetime of the resolver, so it is
-        // kept as a plain field instead of living behind `fake_dns`'s async
-        // lock — this method is called on the dispatch hot path and must not
-        // await or block on a writer.
-        let Some(range) = self.fake_ip_range else {
+        // The pool bounds are fixed for the lifetime of the resolver, so they
+        // are kept as plain fields instead of living behind `fake_dns`'s
+        // async lock — this method is called on the dispatch hot path and must
+        // not await or block on a writer.
+        let Some((min, max)) = self.fake_ip_pool else {
             return false;
         };
         let net::IpAddr::V4(v4) = ip else {
@@ -866,7 +883,14 @@ impl ClashResolver for EnhancedResolver {
         if v4.is_broadcast() || v4.is_multicast() {
             return false;
         }
-        range.contains(&ip)
+        // Only allocatable addresses count: the network address and gateway
+        // (`min - 1`) are never handed out as fake IPs and may be real
+        // destinations (e.g. the TUN gateway 198.18.0.1).
+        (min..=max).contains(&v4)
+    }
+
+    fn fake_ip_range_reserved(&self) -> bool {
+        self.fake_ip_range_reserved
     }
 
     async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
@@ -1406,6 +1430,75 @@ mod tests {
         Arc::new(tokio::sync::RwLock::new(map))
     }
 
+    /// Local UDP DNS mock answering every A query with `answer`.  Returns the
+    /// listening port and a counter of queries received.
+    async fn spawn_mock_dns(
+        answer: Ipv4Addr,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+        let sock = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock dns");
+        let port = sock.local_addr().unwrap().port();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(req) = op::Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                seen_clone.fetch_add(1, Ordering::SeqCst);
+                let mut resp =
+                    op::Message::response(req.metadata.id, req.metadata.op_code);
+                resp.metadata.recursion_desired = true;
+                resp.metadata.recursion_available = true;
+                resp.metadata.response_code = op::ResponseCode::NoError;
+                for q in req.queries.iter() {
+                    resp.add_query(q.clone());
+                    if q.query_type() == rr::RecordType::A {
+                        let rec = rr::Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            rr::RData::A(rr::rdata::A::new(
+                                answer.octets()[0],
+                                answer.octets()[1],
+                                answer.octets()[2],
+                                answer.octets()[3],
+                            )),
+                        );
+                        resp.add_answer(rec);
+                    }
+                }
+                if let Ok(bytes) = resp.to_vec() {
+                    let _ = sock.send_to(&bytes, peer).await;
+                }
+            }
+        });
+        (port, seen)
+    }
+
+    /// Binds a UDP socket that never replies, simulating a dead upstream.
+    async fn spawn_blackhole_dns() -> u16 {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole dns");
+        let port = sock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                if sock.recv_from(&mut buf).await.is_err() {
+                    break;
+                }
+            }
+        });
+        port
+    }
+
     fn make_proxy_nameserver_config() -> (
         crate::app::dns::config::Config,
         crate::app::dns::config::NameServer,
@@ -1481,7 +1574,26 @@ mod tests {
             false,
         );
 
-        let (config, _) = make_proxy_nameserver_config();
+        // Local mock upstreams only: the test must not depend on real
+        // network DNS (which a host resolver hijack can turn into fake IPs).
+        let expected: Ipv4Addr = "203.0.113.7".parse().unwrap();
+        let (proxy_port, proxy_seen) = spawn_mock_dns(expected).await;
+        let (main_port, main_seen) = spawn_mock_dns("198.51.100.1".parse().unwrap()).await;
+        let ns = |port: u16| NameServer {
+            net: DNSNetMode::Udp,
+            host: url::Host::Ipv4("127.0.0.1".parse().unwrap()),
+            port,
+            interface: None,
+            proxy: None,
+        };
+        let config = Config {
+            enable: true,
+            ipv6: false,
+            proxy_server_nameserver: Some(vec![ns(proxy_port)]),
+            default_nameserver: vec![ns(main_port)],
+            nameserver: vec![ns(main_port)],
+            ..Default::default()
+        };
         // Register "one.one.one.one" as a proxy server domain.
         let outbounds = make_outbound_registry(&[("cf-proxy", "one.one.one.one")]);
 
@@ -1499,19 +1611,24 @@ mod tests {
                 .is_some()
         );
 
-        // The domain should resolve successfully through the proxy nameserver
-        // path.
-        let ip = resolver
-            .resolve("one.one.one.one", false)
-            .await
-            .expect("should resolve one.one.one.one")
-            .expect("should return an IP for one.one.one.one");
-        // one.one.one.one always resolves to 1.1.1.1 or 1.0.0.1
-        assert!(
-            ip.to_string() == "1.1.1.1" || ip.to_string() == "1.0.0.1",
+        // The domain must be resolved through the proxy nameserver, not the
+        // main nameservers.
+        let ip = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolver.resolve("one.one.one.one", false),
+        )
+        .await
+        .expect("resolve timed out")
+        .expect("should resolve one.one.one.one")
+        .expect("should return an IP for one.one.one.one");
+        assert_eq!(
+            ip,
+            std::net::IpAddr::V4(expected),
             "unexpected IP: {}",
             ip
         );
+        assert!(proxy_seen.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(main_seen.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1688,22 +1805,29 @@ mod tests {
             false,
         );
 
-        let ns = |ip: &str| NameServer {
+        // Two local upstreams: the first never answers, so the answer can
+        // only come from the second policy client.
+        let expected: Ipv4Addr = "9.9.9.9".parse().unwrap();
+        let blackhole_port = spawn_blackhole_dns().await;
+        let (reply_port, reply_seen) = spawn_mock_dns(expected).await;
+        let (main_port, main_seen) =
+            spawn_mock_dns("198.51.100.1".parse().unwrap()).await;
+        let ns = |port: u16| NameServer {
             net: DNSNetMode::Udp,
-            host: url::Host::Ipv4(ip.parse().unwrap()),
-            port: 53,
+            host: url::Host::Ipv4("127.0.0.1".parse().unwrap()),
+            port,
             interface: None,
             proxy: None,
         };
 
         let config = Config {
             enable: true,
-            default_nameserver: vec![ns("1.1.1.1")],
-            nameserver: vec![ns("1.1.1.1")],
+            default_nameserver: vec![ns(main_port)],
+            nameserver: vec![ns(main_port)],
             fallback: vec![],
             nameserver_policy: HashMap::from([(
                 "+.policy.example".to_string(),
-                vec![ns("8.8.8.8"), ns("9.9.9.9")],
+                vec![ns(blackhole_port), ns(reply_port)],
             )]),
             ..Default::default()
         };
@@ -1735,5 +1859,19 @@ mod tests {
             2,
             "both policy upstreams must become clients"
         );
+
+        // End-to-end: the policy list is raced and the live second upstream
+        // wins, while the main nameserver is never asked.
+        let ip = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolver.resolve("www.policy.example", false),
+        )
+        .await
+        .expect("policy resolve timed out")
+        .expect("should resolve via policy")
+        .expect("should return an IP");
+        assert_eq!(ip, std::net::IpAddr::V4(expected));
+        assert!(reply_seen.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(main_seen.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

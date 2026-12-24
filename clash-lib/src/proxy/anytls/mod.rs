@@ -1470,6 +1470,64 @@ mod tests {
         assert_eq!(&buf, b"resp");
     }
 
+    /// A remote FIN only ends the inbound half: the local write half may still
+    /// be uploading, so the session must stay active until the local stream is
+    /// dropped, and only then return to the idle pool.
+    #[tokio::test]
+    async fn test_mux_remote_fin_keeps_session_active_until_local_drop() {
+        let h = make_handler(false, false);
+        let sess = mk_sess(("1.2.3.4", 80));
+        let (client, mut server) = duplex(65536);
+        let mut s1 = session::MuxSession::start(
+            "test".to_owned(),
+            Arc::clone(&h.pool),
+            Box::new(client),
+            &h.password_sha256,
+            &sess,
+        )
+        .await
+        .unwrap();
+        drain_handshake(&mut server).await;
+        read_frame_raw(&mut server).await; // SYN 1
+        read_frame_raw(&mut server).await; // PSH 1 dest
+
+        // Server sends data then half-closes (FIN).
+        Handler::write_frame(&mut server, CMD_PSH, 1, b"one")
+            .await
+            .unwrap();
+        Handler::write_frame(&mut server, CMD_FIN, 1, &[]).await.unwrap();
+
+        let mut recv = Vec::new();
+        s1.read_to_end(&mut recv).await.unwrap();
+        assert_eq!(recv, b"one");
+
+        // Local half is still open: the session must not be idle yet.
+        assert!(
+            h.pool.take_idle().is_none(),
+            "remote FIN must not release the active slot while the local stream lives"
+        );
+
+        // Local upload still works after the remote FIN.
+        s1.write_all(b"tail").await.unwrap();
+        s1.flush().await.unwrap();
+        let (cmd, sid, data) = read_frame_raw(&mut server).await;
+        assert_eq!((cmd, sid), (CMD_PSH, 1));
+        assert_eq!(data, b"tail");
+
+        drop(s1);
+        // Drop enqueues a FIN for sid 1; consume it.
+        loop {
+            let (cmd, sid, _) = read_frame_raw(&mut server).await;
+            if cmd == CMD_FIN && sid == 1 {
+                break;
+            }
+        }
+        assert!(
+            h.pool.take_idle().is_some(),
+            "dropping the local stream should return the session to the pool"
+        );
+    }
+
     #[tokio::test]
     async fn test_mux_heartbeat_and_synack_error() {
         let h = make_handler(false, false);

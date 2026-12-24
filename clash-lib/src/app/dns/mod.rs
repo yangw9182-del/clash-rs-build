@@ -132,6 +132,16 @@ pub trait ClashResolver: Sync + Send {
         false
     }
 
+    /// Whether the fake-IP pool lives in the reserved benchmark range
+    /// (`198.18.0.0/15`).  Only then is an unmapped address inside the pool
+    /// guaranteed not to be a real destination, so the dispatcher may drop it
+    /// immediately.  A user-configured pool overlapping real LAN/private
+    /// space must fall back to dialing literal addresses on a reverse-lookup
+    /// miss.  Default `false` (conservative).
+    fn fake_ip_range_reserved(&self) -> bool {
+        false
+    }
+
     fn ipv6(&self) -> bool;
     fn set_ipv6(&self, enable: bool);
 

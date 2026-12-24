@@ -156,11 +156,11 @@ pub struct ThreadSafeCacheFile {
 
 impl ThreadSafeCacheFile {
     pub fn new(path: &str, store_selected: bool) -> Self {
-        let store = Arc::new(tokio::sync::RwLock::new(CacheFile::new(
-            path,
-            store_selected,
-        )));
-        let dirty = Arc::new(AtomicBool::new(false));
+        let (cache, trimmed) = CacheFile::new(path, store_selected);
+        let store = Arc::new(tokio::sync::RwLock::new(cache));
+        // A load-time trim dropped entries from an oversized on-disk table;
+        // mark dirty so the periodic writer rewrites the trimmed file.
+        let dirty = Arc::new(AtomicBool::new(trimmed));
 
         let path = path.to_string();
         let store_clone = store.clone();
@@ -321,7 +321,9 @@ struct CacheFile {
 }
 
 impl CacheFile {
-    pub fn new(path: &str, store_selected: bool) -> Self {
+    /// Loads the cache file.  Returns the cache and whether load-time
+    /// trimming dropped stale fake-IP pairs (so the caller knows to persist).
+    pub fn new(path: &str, store_selected: bool) -> (Self, bool) {
         let mut db = match std::fs::read_to_string(path) {
             Ok(s) => match serde_yaml::from_str::<Db>(&s) {
                 Ok(db) => db,
@@ -357,13 +359,16 @@ impl CacheFile {
         let mut age = FakeIpAge::default();
         age.seed_from_db(&db);
 
-        Self {
-            db,
-            store_selected,
-            fake_ip_capacity: cap,
-            fake_ip_ttl: fake_ip_ttl(),
-            age,
-        }
+        (
+            Self {
+                db,
+                store_selected,
+                fake_ip_capacity: cap,
+                fake_ip_ttl: fake_ip_ttl(),
+                age,
+            },
+            dropped > 0,
+        )
     }
 
     pub fn store_selected(&self) -> bool {
@@ -621,7 +626,7 @@ mod tests {
 
     /// Build a `CacheFile` around an in-memory table (no disk access).
     fn cache_with(db: Db, cap: usize) -> CacheFile {
-        let mut cache = CacheFile::new("", false);
+        let (mut cache, _) = CacheFile::new("", false);
         cache.db = db;
         cache.fake_ip_capacity = cap;
         cache.age = FakeIpAge::default();

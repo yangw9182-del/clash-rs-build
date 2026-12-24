@@ -51,6 +51,10 @@ const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// slow stream's inbox before failing that stream instead of blocking the
 /// whole multiplexed session.
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on reading the remainder of a frame once its first byte has
+/// arrived.  A peer that trickles frame bytes could otherwise hold the whole
+/// multiplexed session hostage without ever sending a complete frame.
+const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -88,6 +92,32 @@ struct PendingSend {
     >,
     take: usize,
     fin: bool,
+    /// Deadline for the queued send.  Without it a stuck TLS writer leaves
+    /// `poll_write`/`poll_shutdown` pending forever.
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+/// Cancellation guard for [`MuxSession::open_stream`]: if the future is
+/// dropped before the SYN+address frame is queued (or the send fails), remove
+/// the stream entry and release its active slot so the session can return to
+/// the idle pool instead of leaking a phantom active stream.
+struct StreamOpenGuard {
+    session: Arc<MuxSession>,
+    sid: u32,
+    end: Arc<StreamEnd>,
+    armed: bool,
+}
+
+impl Drop for StreamOpenGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = lock(&self.session.streams).remove(&self.sid);
+        if !self.end.finished.swap(true, Ordering::AcqRel) {
+            self.session.stream_finished();
+        }
+    }
 }
 
 /// One multiplexed AnyTLS session: a single TLS stream carrying frames for
@@ -247,52 +277,63 @@ impl MuxSession {
         }
         self.active_streams.fetch_add(1, Ordering::AcqRel);
         self.clear_idle();
+        let mut guard = StreamOpenGuard {
+            session: Arc::clone(self),
+            sid,
+            end: Arc::clone(&end),
+            armed: true,
+        };
 
         if tokio::time::timeout(SESSION_SEND_TIMEOUT, self.tx.send(frames.freeze()))
             .await
             .is_err()
         {
-            let _ = lock(&self.streams).remove(&sid);
-            if !end.finished.swap(true, Ordering::AcqRel) {
-                self.stream_finished();
-            }
             // Timeout or closed channel (the sender's only other error).
+            // `guard` drops here and undoes the stream registration.
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "anytls session send failed or timed out",
             ));
         }
+        guard.armed = false;
         Ok(MuxStream::new(Arc::clone(self), sid, srx, end))
     }
 
     fn stream_finished(self: &Arc<Self>) {
-        let prev = self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        if self.is_closed() {
+            return;
+        }
+        let Ok(prev) = self.active_streams.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |n| n.checked_sub(1),
+        ) else {
+            return;
+        };
         if prev == 1
             && !self.is_closed()
             && let Some(pool) = self.pool.upgrade()
         {
+            pool.ensure_cleanup();
             pool.mark_idle(Arc::clone(self));
         }
     }
 
-    /// Remote FIN (or stream reset): drop the stream's inbox sender so the
-    /// owning MuxStream sees EOF / error, and release its active slot.
+    /// Remote FIN: drop the stream's inbox sender so the owning MuxStream sees
+    /// EOF.  The active slot is intentionally NOT released here: the local
+    /// write half may still be uploading, so the session must stay active
+    /// until the MuxStream itself is dropped (or the session closes).
     fn finish_remote(self: &Arc<Self>, sid: u32) {
-        let entry = lock(&self.streams).remove(&sid);
-        if let Some(e) = entry
-            && !e.end.finished.swap(true, Ordering::AcqRel)
-        {
-            self.stream_finished();
-        }
+        let _ = lock(&self.streams).remove(&sid);
     }
 
     fn fail_stream(self: &Arc<Self>, sid: u32, msg: String) {
+        // Removing the entry drops the inbox sender (the stream sees EOF once
+        // buffered frames drain) and records the error for its next read.  The
+        // active slot is released by drop_local / close, never here.
         let entry = lock(&self.streams).remove(&sid);
-        if let Some(e) = entry
-            && !e.end.finished.swap(true, Ordering::AcqRel)
-        {
+        if let Some(e) = entry {
             *lock(&e.end.error) = Some(msg);
-            self.stream_finished();
         }
     }
 
@@ -305,8 +346,10 @@ impl MuxSession {
         end: &Arc<StreamEnd>,
         send_fin: bool,
     ) {
-        let existed = lock(&self.streams).remove(&sid).is_some();
-        if existed && !end.finished.swap(true, Ordering::AcqRel) {
+        let _ = lock(&self.streams).remove(&sid);
+        // Release the active slot even when the remote FIN already removed the
+        // entry (that path no longer decrements it).
+        if !end.finished.swap(true, Ordering::AcqRel) {
             self.stream_finished();
         }
         if send_fin {
@@ -367,20 +410,30 @@ impl MuxSession {
     async fn reader_loop(self: Arc<Self>, mut reader: ReadHalf<AnyStream>) {
         loop {
             let mut hdr = [0u8; 7];
-            if let Err(err) = reader.read_exact(&mut hdr).await {
-                if err.kind() == io::ErrorKind::UnexpectedEof {
+            // An idle session may stay silent indefinitely, so only the wait
+            // for the first byte is unbounded.  Once a frame has started, the
+            // rest of the header and payload must arrive within
+            // `FRAME_READ_TIMEOUT`, otherwise one slow/trickling peer stalls
+            // every multiplexed stream behind it.
+            match reader.read(&mut hdr[..1]).await {
+                Ok(0) => {
                     self.close(None);
-                } else {
-                    self.close(Some(&format!("anytls session read: {err}")));
+                    break;
                 }
-                break;
+                Ok(_) => {}
+                Err(err) => {
+                    self.close(Some(&format!("anytls session read: {err}")));
+                    break;
+                }
             }
-            let (cmd, sid, len) = decode_header(&hdr);
-            let payload = if len == 0 {
-                Bytes::new()
-            } else {
-                let mut buf = vec![0u8; len as usize];
-                if let Err(err) = reader.read_exact(&mut buf[..]).await {
+            match tokio::time::timeout(
+                FRAME_READ_TIMEOUT,
+                reader.read_exact(&mut hdr[1..]),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
                     if err.kind() == io::ErrorKind::UnexpectedEof {
                         self.close(None);
                     } else {
@@ -390,12 +443,56 @@ impl MuxSession {
                     }
                     break;
                 }
+                Err(_) => {
+                    self.close(Some("anytls session read timed out"));
+                    break;
+                }
+            }
+            let (cmd, sid, len) = decode_header(&hdr);
+            let payload = if len == 0 {
+                Bytes::new()
+            } else {
+                let mut buf = vec![0u8; len as usize];
+                match tokio::time::timeout(
+                    FRAME_READ_TIMEOUT,
+                    reader.read_exact(&mut buf[..]),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        if err.kind() == io::ErrorKind::UnexpectedEof {
+                            self.close(None);
+                        } else {
+                            self.close(Some(&format!(
+                                "anytls session read: {err}"
+                            )));
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        self.close(Some("anytls session read timed out"));
+                        break;
+                    }
+                }
                 Bytes::from(buf)
             };
             match cmd {
                 CMD_PSH => {
                     let tx = lock(&self.streams).get(&sid).map(|e| e.tx.clone());
                     if let Some(tx) = tx {
+                        // Fast path: hand the frame straight to the stream's
+                        // inbox when it has room.  This keeps the shared
+                        // reader loop from parking on a slow consumer.
+                        let payload = match tx.try_send(payload) {
+                            Ok(()) => continue,
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                continue;
+                            }
+                            Err(mpsc::error::TrySendError::Full(payload)) => {
+                                payload
+                            }
+                        };
                         match tokio::time::timeout(
                             STREAM_SEND_TIMEOUT,
                             tx.send(payload),
@@ -551,7 +648,6 @@ impl MuxStream {
             return Poll::Ready(Ok(()));
         };
         match p.fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => {
                 self.pending = None;
                 Poll::Ready(Ok(()))
@@ -562,6 +658,20 @@ impl MuxStream {
                     io::ErrorKind::BrokenPipe,
                     "anytls session closed",
                 )))
+            }
+            Poll::Pending => {
+                if p.sleep.as_mut().poll(cx).is_ready() {
+                    let msg = "anytls stream send timed out";
+                    self.pending = None;
+                    // The shared writer is stuck; close the session so its
+                    // other streams fail promptly instead of hanging too.
+                    self.session.close(Some(msg));
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        msg,
+                    )));
+                }
+                Poll::Pending
             }
         }
     }
@@ -674,6 +784,7 @@ impl AsyncWrite for MuxStream {
             fut,
             take,
             fin: false,
+            sleep: Box::pin(tokio::time::sleep(SESSION_SEND_TIMEOUT)),
         });
         match this.poll_pending(cx) {
             Poll::Pending => Poll::Pending,
@@ -761,6 +872,7 @@ impl AsyncWrite for MuxStream {
             fut,
             take: 0,
             fin: true,
+            sleep: Box::pin(tokio::time::sleep(SESSION_SEND_TIMEOUT)),
         });
         // Do not set `fin_sent` until the pending send actually completes, so
         // dropping the stream while it is pending still sends FIN via Drop.
@@ -802,6 +914,10 @@ pub(super) struct SessionPool {
     idle_timeout: Duration,
     min_idle: usize,
     check_interval: Duration,
+    /// Set once the background cleanup task has been spawned.  If the pool is
+    /// created before the tokio runtime exists, `register` retries the spawn
+    /// when the first session starts.
+    cleanup_started: AtomicBool,
 }
 
 fn effective_secs(v: Option<u64>, default: u64) -> u64 {
@@ -834,18 +950,23 @@ impl SessionPool {
             idle_timeout: timeout,
             min_idle: min_idle.unwrap_or(0).min(usize::MAX as u64) as usize,
             check_interval: check,
+            cleanup_started: AtomicBool::new(false),
         });
-        Self::spawn_cleanup(Arc::clone(&pool));
+        pool.ensure_cleanup();
         pool
     }
 
-    fn spawn_cleanup(pool: Arc<Self>) {
+    /// Spawn the periodic idle-session cleanup task exactly once, retrying if
+    /// called outside a tokio runtime.
+    fn ensure_cleanup(self: &Arc<Self>) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let weak = Arc::downgrade(&pool);
-        let interval = pool.check_interval;
-        drop(pool);
+        if self.cleanup_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let interval = self.check_interval;
         handle.spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
@@ -863,10 +984,13 @@ impl SessionPool {
         g.next_seq
     }
 
-    fn register(&self, weak: Weak<MuxSession>) {
-        let mut g = lock(&self.inner);
-        g.sessions.retain(|w| w.upgrade().is_some());
-        g.sessions.push(weak);
+    fn register(self: &Arc<Self>, weak: Weak<MuxSession>) {
+        {
+            let mut g = lock(&self.inner);
+            g.sessions.retain(|w| w.upgrade().is_some());
+            g.sessions.push(weak);
+        }
+        self.ensure_cleanup();
     }
 
     fn remove(&self, seq: u64) {

@@ -45,7 +45,7 @@ pub fn day_number() -> u32 {
 }
 
 /// Where a pattern ended up after bucketing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Bucket {
     Deep,
     Single,
@@ -91,18 +91,18 @@ pub struct FilterSet {
     exotic: Option<trie::StringTrie<bool>>,
     exotic_count: usize,
     matched: AtomicU64,
-    /// `pattern key -> (bucket, last hit day)`.  Only patterns that have
+    /// `bucket -> (pattern key -> last hit day)`.  Only patterns that have
     /// actually matched since startup appear here, so the footprint is bounded
     /// by *used* entries (hundreds), not by the whole 6115-pattern corpus.
     ///
-    /// The bucket is kept with the key because the same bare suffix can exist as
-    /// both `foo.com` and `+.foo.com`; without it, spelling the key back into
-    /// config form would be a guess.
+    /// The bucket is part of the map key because the same bare suffix can
+    /// coexist as `foo.com`, `+.foo.com` and `*.foo.com`; keying by suffix
+    /// alone would collapse them into whichever spelling hit first.
     ///
     /// A `std::sync::Mutex` is safe here: `matches()` is only ever called from
     /// `FakeDns::should_skip`, which runs while the caller already holds the
     /// `FakeDns` write lock, so this never contends and never awaits.
-    hits: std::sync::Mutex<HashMap<Box<str>, (Bucket, u32)>>,
+    hits: std::sync::Mutex<HitMap>,
 }
 
 /// Hard ceiling on tracked patterns.  Reached only if more than this many
@@ -110,6 +110,14 @@ pub struct FilterSet {
 /// whole corpus is live — at that point the upkeep script has nothing to
 /// delete anyway, so dropping further tracking is harmless.
 const HITS_CAP: usize = 8192;
+
+/// Hit tracker keyed by bucket first, then bare suffix.  `total` is kept under
+/// the same lock so the cap check is O(1).
+#[derive(Default)]
+struct HitMap {
+    total: usize,
+    by_bucket: HashMap<Bucket, HashMap<Box<str>, u32>>,
+}
 
 impl FilterSet {
     /// Build from config patterns.  Returns `None` when no pattern is usable,
@@ -125,7 +133,7 @@ impl FilterSet {
             exotic: None,
             exotic_count: 0,
             matched: AtomicU64::new(0),
-            hits: std::sync::Mutex::new(HashMap::new()),
+            hits: std::sync::Mutex::new(HitMap::default()),
         };
 
         let mut exotic_patterns: Vec<Box<str>> = Vec::new();
@@ -236,13 +244,18 @@ impl FilterSet {
             return;
         };
         let today = day_number();
-        if let Some(slot) = hits.get_mut(key) {
-            // Refresh the day only; the bucket recorded on first insert already
-            // says how to spell the key back, and each bare suffix has exactly
-            // one bucket in practice.
-            slot.1 = today;
-        } else if hits.len() < HITS_CAP {
-            hits.insert(Box::from(key), (bucket, today));
+        if let Some(day) = hits
+            .by_bucket
+            .get_mut(&bucket)
+            .and_then(|m| m.get_mut(key))
+        {
+            *day = today;
+        } else if hits.total < HITS_CAP {
+            hits.by_bucket
+                .entry(bucket)
+                .or_default()
+                .insert(Box::from(key), today);
+            hits.total += 1;
         }
     }
 
@@ -252,10 +265,13 @@ impl FilterSet {
         let Ok(hits) = self.hits.lock() else {
             return Vec::new();
         };
-        hits.iter()
-            .map(|(key, (bucket, day))| PatternHit {
-                pattern: render_key(*bucket, key),
-                day: *day,
+        hits.by_bucket
+            .iter()
+            .flat_map(|(bucket, map)| {
+                map.iter().map(move |(key, day)| PatternHit {
+                    pattern: render_key(*bucket, key),
+                    day: *day,
+                })
             })
             .collect()
     }
@@ -456,7 +472,12 @@ mod tests {
     fn exotic_keeps_trie_semantics() {
         let f = set(&["+.stun.*.*"]);
         assert!(f.matches("global.stun.website.com"));
-        assert!(!f.matches("stun.website.com"));
+        // The trie's `+` branch matches the zero-prefix form too, so the
+        // two-wildcard tail collapses onto any `stun.*.*` host.  This is the
+        // upstream trie behaviour (unchanged by the bucketing refactor).
+        assert!(f.matches("stun.website.com"));
+        assert!(!f.matches("stun.website"));
+        assert!(!f.matches("example.com"));
         assert_eq!(f.stats().exotic, 1);
     }
 
@@ -538,10 +559,71 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("+.example.com".to_string(), today),
                 ("*.single.test".to_string(), today),
+                ("+.example.com".to_string(), today),
                 ("exact.test".to_string(), today),
             ]
+        );
+    }
+
+    #[test]
+    fn same_suffix_in_different_buckets_is_tracked_separately() {
+        // `+.foo.com` (Deep) shadows Exact and Single for every host it
+        // covers, so hit tracking only observes Deep here.  The storage can
+        // still hold all three spellings independently.
+        let f = set(&["foo.com", "+.foo.com", "*.foo.com"]);
+        assert!(f.matches("foo.com"));
+        assert!(f.matches("a.foo.com"));
+        let mut patterns: Vec<String> =
+            f.hits().into_iter().map(|h| h.pattern).collect();
+        patterns.sort();
+        // Bare name hit Exact; descendant hit Deep (which shadows Single).
+        assert_eq!(
+            patterns,
+            vec!["+.foo.com".to_string(), "foo.com".to_string()]
+        );
+
+        // Directly record the same bare suffix under every bucket and make
+        // sure none of them collide in the map.
+        let f = set(&["foo.com", "+.foo.com", "*.foo.com"]);
+        for bucket in [Bucket::Exact, Bucket::Deep, Bucket::Single] {
+            f.record_hit(bucket, "foo.com");
+        }
+        let mut patterns: Vec<String> =
+            f.hits().into_iter().map(|h| h.pattern).collect();
+        patterns.sort();
+        assert_eq!(
+            patterns,
+            vec![
+                "*.foo.com".to_string(),
+                "+.foo.com".to_string(),
+                "foo.com".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn deep_and_single_same_suffix_both_tracked() {
+        // Deep (`+.foo.com`) also covers one-label hosts, and takes priority
+        // in the matcher, so a host under `*.foo.com` only reaches Single when
+        // no Deep suffix covers it.
+        let f = set(&["+.foo.com", "*.foo.com"]);
+        assert!(f.matches("a.foo.com"));
+        assert!(f.matches("a.b.foo.com"));
+        let hits = f.hits();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pattern, "+.foo.com");
+
+        // Both buckets can track the same suffix independently.
+        let f = set(&["+.foo.com", "*.foo.com"]);
+        f.record_hit(Bucket::Deep, "foo.com");
+        f.record_hit(Bucket::Single, "foo.com");
+        let mut patterns: Vec<String> =
+            f.hits().into_iter().map(|h| h.pattern).collect();
+        patterns.sort();
+        assert_eq!(
+            patterns,
+            vec!["*.foo.com".to_string(), "+.foo.com".to_string()]
         );
     }
 
@@ -562,7 +644,12 @@ mod tests {
             // Simulate an older stamp: the tracker must overwrite it, never keep
             // the first day seen.
             let mut guard = f.hits.lock().unwrap();
-            guard.get_mut("example.com").unwrap().1 = 1;
+            *guard
+                .by_bucket
+                .get_mut(&Bucket::Deep)
+                .unwrap()
+                .get_mut("example.com")
+                .unwrap() = 1;
         }
         assert!(f.matches("b.example.com"));
         let hits = f.hits();

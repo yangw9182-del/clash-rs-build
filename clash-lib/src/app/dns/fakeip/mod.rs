@@ -34,6 +34,50 @@ pub trait Store: Sync + Send {
 
 pub type ThreadSafeFakeDns = Arc<RwLock<FakeDns>>;
 
+/// Allocatable IPv4 bounds `(min, max)` of the pool served by [`FakeDns`]
+/// for `ipnet`.  The network address and the gateway (`network + 1`) are
+/// never handed out, so callers checking "is this a stale allocation" must
+/// not treat them as pool members.  Returns `None` when the subnet is too
+/// small to hold two usable addresses.
+pub fn pool_bounds(
+    ipnet: ipnet::IpNet,
+) -> Option<(net::Ipv4Addr, net::Ipv4Addr)> {
+    let net::IpAddr::V4(network) = ipnet.network() else {
+        return None;
+    };
+    let host_bits =
+        ipnet.max_prefix_len().checked_sub(ipnet.prefix_len())?;
+    if host_bits < 2 {
+        return None;
+    }
+    let total = (1u64 << host_bits) - 2;
+    let min = u32::from(network) as u64 + 2;
+    let max = min + total - 1;
+    if max > u32::MAX as u64 {
+        return None;
+    }
+    Some((
+        net::Ipv4Addr::from(min as u32),
+        net::Ipv4Addr::from(max as u32),
+    ))
+}
+
+/// Whether `ipnet` lies entirely inside the RFC 2544 benchmark range
+/// `198.18.0.0/15`.  Only such a pool is guaranteed never to collide with a
+/// real destination, so only then can an unmapped address be dropped.
+pub fn is_reserved_pool(ipnet: ipnet::IpNet) -> bool {
+    let net::IpAddr::V4(_) = ipnet.network() else {
+        return false;
+    };
+    if ipnet.prefix_len() < 15 {
+        return false;
+    }
+    let Ok(reserved) = "198.18.0.0/15".parse::<ipnet::IpNet>() else {
+        return false;
+    };
+    reserved.contains(&ipnet.network())
+}
+
 pub struct FakeDns {
     max: u32,
     min: u32,
@@ -432,5 +476,45 @@ mod tests {
         let ip2 = pool.lookup("bar.com").await;
         assert_eq!(ip1, ip2);
         assert_eq!(pool.reverse_lookup(ip2).await, Some("bar.com".to_string()));
+    }
+
+    #[test]
+    fn test_pool_bounds_and_reserved() {
+        let bounds = |s: &str| {
+            super::pool_bounds(s.parse::<ipnet::IpNet>().unwrap())
+        };
+        // /24: skip the network (.0) and gateway (.1); last host is .255.
+        assert_eq!(
+            bounds("192.168.10.0/24"),
+            Some((
+                "192.168.10.2".parse::<net::Ipv4Addr>().unwrap(),
+                "192.168.10.255".parse::<net::Ipv4Addr>().unwrap()
+            ))
+        );
+        // /16: min 198.18.0.2, max 198.18.255.255.
+        assert_eq!(
+            bounds("198.18.0.0/16"),
+            Some((
+                "198.18.0.2".parse::<net::Ipv4Addr>().unwrap(),
+                "198.18.255.255".parse::<net::Ipv4Addr>().unwrap()
+            ))
+        );
+        // Prefixes with fewer than 2 host bits have no usable pool.
+        assert_eq!(bounds("192.168.0.0/31"), None);
+        assert_eq!(bounds("192.168.0.0/32"), None);
+
+        let reserved = |s: &str| {
+            super::is_reserved_pool(s.parse::<ipnet::IpNet>().unwrap())
+        };
+        // RFC 2544 benchmarking space inside 198.18.0.0/15.
+        assert!(reserved("198.18.0.1/16"));
+        assert!(reserved("198.18.0.0/15"));
+        assert!(reserved("198.19.0.0/16"));
+        // Outside the reserved block or broader than it.  (198.19.0.0/15
+        // normalizes to 198.18.0.0/15, so it is reserved.)
+        assert!(reserved("198.19.0.0/15"));
+        assert!(!reserved("198.18.0.0/14"));
+        assert!(!reserved("10.0.0.0/8"));
+        assert!(!reserved("192.168.1.0/24"));
     }
 }

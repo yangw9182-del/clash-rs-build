@@ -179,6 +179,26 @@ pub struct CopyBuffer {
     /// Bytes transferred since the last cooperative yield. See
     /// [`YIELD_EVERY_BYTES`] for rationale.
     bytes_since_yield: u64,
+    /// When the idle timer was last refreshed due to write progress.
+    last_idle_reset: Option<std::time::Instant>,
+}
+
+/// Write progress refreshes the idle timer at most once per
+/// `duration / 4`.  Refreshing on every `poll_write` chunk would churn the
+/// shared timer wheel on every 16 KiB; refreshing only on a fully drained
+/// buffer lets a slow-but-progressing writer exceed the idle timeout and get
+/// killed.  This helper bounds both: progress is always eventually credited,
+/// and timer resets stay rare (at most 4 per timeout period).
+fn idle_reset_due(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    duration: Duration,
+) -> bool {
+    let interval = duration / 4;
+    match last {
+        None => true,
+        Some(t) => now.saturating_duration_since(t) >= interval,
+    }
 }
 
 impl Default for CopyBuffer {
@@ -200,6 +220,7 @@ impl CopyBuffer {
             amt: 0,
             lease,
             bytes_since_yield: 0,
+            last_idle_reset: None,
         }
     }
 
@@ -212,6 +233,7 @@ impl CopyBuffer {
             amt: 0,
             lease: BufferLease::acquire(size)?,
             bytes_since_yield: 0,
+            last_idle_reset: None,
         })
     }
 
@@ -293,6 +315,25 @@ impl CopyBuffer {
                     self.bytes_since_yield =
                         self.bytes_since_yield.saturating_add(i as u64);
                     self.need_flush = true;
+                    // Credit write progress without churning the timer wheel:
+                    // any write (even a partial one) proves the connection is
+                    // alive, and the throttled reset keeps slow-but-draining
+                    // transfers from being killed by the idle timeout.
+                    if let (Some(timeout), Some(duration)) =
+                        (idle_timeout.as_mut(), idle_timeout_duration)
+                    {
+                        let now = std::time::Instant::now();
+                        if idle_reset_due(
+                            self.last_idle_reset,
+                            now,
+                            duration,
+                        ) {
+                            timeout
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + duration);
+                            self.last_idle_reset = Some(now);
+                        }
+                    }
                 }
 
                 if self.bytes_since_yield >= YIELD_EVERY_BYTES {
@@ -307,21 +348,6 @@ impl CopyBuffer {
                 self.pos <= self.cap,
                 "writer returned length larger than input slice"
             );
-
-            // Reset the idle timer once a whole buffer has been drained.
-            // Draining a full buffer into a slow/backpressured writer can
-            // legitimately take longer than the idle timeout; that is
-            // progress, not an idle connection. Doing this once per buffer
-            // (instead of per poll_write chunk) keeps timer-wheel churn low.
-            if self.pos == self.cap && self.pos > 0 {
-                if let (Some(timeout), Some(duration)) =
-                    (idle_timeout.as_mut(), idle_timeout_duration)
-                {
-                    timeout
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + duration);
-                }
-            }
 
             // If we've written all the data and we've seen EOF, flush out the
             // data and finish the transfer.
@@ -758,18 +784,48 @@ mod tests {
 
     #[test]
     fn test_copy_buffer_pool_reuses_buffer() {
-        let mut b1 = CopyBuffer::new_with_capacity(4096).unwrap();
+        // Use a size no other test uses so parallel tests cannot steal the
+        // pooled allocation between drop and re-acquire.
+        const SIZE: usize = 4093;
+        let mut b1 = CopyBuffer::new_with_capacity(SIZE).unwrap();
         let p1 = b1.lease.as_mut_slice().as_ptr();
-        assert_eq!(b1.lease.as_mut_slice().len(), 4096);
+        assert_eq!(b1.lease.as_mut_slice().len(), SIZE);
         drop(b1);
         // Same size must come back from the pool at the same address.
-        let mut b2 = CopyBuffer::new_with_capacity(4096).unwrap();
-        assert_eq!(b2.lease.as_mut_slice().len(), 4096);
+        let mut b2 = CopyBuffer::new_with_capacity(SIZE).unwrap();
+        assert_eq!(b2.lease.as_mut_slice().len(), SIZE);
         assert_eq!(b2.lease.as_mut_slice().as_ptr(), p1);
         drop(b2);
-        // A smaller request can reuse the larger pooled buffer.
+        // A smaller request may reuse a larger pooled buffer; the reported
+        // slice length must still match the request.
         let mut b3 = CopyBuffer::new_with_capacity(1024).unwrap();
         assert_eq!(b3.lease.as_mut_slice().len(), 1024);
-        b3.lease.as_mut_slice().fill(7);
+        drop(b3);
+    }
+
+    #[test]
+    fn test_idle_reset_due_is_throttled() {
+        let base = std::time::Instant::now();
+        let timeout = Duration::from_secs(8);
+        // First progress always refreshes.
+        assert!(idle_reset_due(None, base, timeout));
+        // Less than duration/4 after the last refresh: skip.
+        assert!(!idle_reset_due(
+            Some(base),
+            base + Duration::from_millis(500),
+            timeout
+        ));
+        // At or after duration/4: refresh again.
+        assert!(idle_reset_due(
+            Some(base),
+            base + Duration::from_secs(2),
+            timeout
+        ));
+        // Clock going backwards (should not happen) is treated as not due.
+        assert!(!idle_reset_due(
+            Some(base),
+            base - Duration::from_millis(1),
+            timeout
+        ));
     }
 }
