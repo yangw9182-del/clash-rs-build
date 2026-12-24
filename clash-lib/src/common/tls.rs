@@ -15,6 +15,40 @@ fn global_root_store() -> Arc<RootCertStore> {
     Arc::new(root_store)
 }
 
+/// Shared webpki verifier built once from the global root store instead of
+/// being rebuilt for every TLS client configuration.
+static GLOBAL_PKI_VERIFIER: LazyLock<Arc<WebPkiServerVerifier>> =
+    LazyLock::new(|| {
+        WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
+            .build()
+            .unwrap()
+    });
+
+/// Signature verification algorithms of the active rustls crypto provider,
+/// resolved once instead of on every verifier construction.
+static GLOBAL_SUPPORTED_ALGORITHMS: LazyLock<rustls::crypto::WebPkiSupportedAlgorithms> =
+    LazyLock::new(|| {
+        rustls::crypto::CryptoProvider::get_default()
+            .map(|p| p.signature_verification_algorithms)
+            .unwrap_or_else(|| {
+                #[cfg(feature = "ring")]
+                {
+                    rustls::crypto::ring::default_provider()
+                        .signature_verification_algorithms
+                }
+                #[cfg(not(feature = "ring"))]
+                {
+                    rustls::crypto::aws_lc_rs::default_provider()
+                        .signature_verification_algorithms
+                }
+            })
+    });
+
+/// Copy of the shared webpki verifier (cheap `Arc` clone).
+fn global_pki_verifier() -> Arc<WebPkiServerVerifier> {
+    Arc::clone(&GLOBAL_PKI_VERIFIER)
+}
+
 pub(crate) fn is_inline_pem(value: &str) -> bool {
     value.contains("-----BEGIN")
 }
@@ -184,32 +218,16 @@ pub struct DefaultTlsVerifier {
     /// Supported signature schemes of the active crypto provider, used to
     /// verify the handshake transcript signature whenever webpki chain
     /// verification is bypassed (`skip` or certificate pinning).
-    supported: rustls::crypto::WebPkiSupportedAlgorithms,
+    supported: &'static rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl DefaultTlsVerifier {
     pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
-        let supported = rustls::crypto::CryptoProvider::get_default()
-            .map(|p| p.signature_verification_algorithms)
-            .unwrap_or_else(|| {
-                #[cfg(feature = "ring")]
-                {
-                    rustls::crypto::ring::default_provider()
-                        .signature_verification_algorithms
-                }
-                #[cfg(not(feature = "ring"))]
-                {
-                    rustls::crypto::aws_lc_rs::default_provider()
-                        .signature_verification_algorithms
-                }
-            });
         Self {
             fingerprint: fingerprint.as_deref().map(normalize_fingerprint),
             skip,
-            pki: WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-                .build()
-                .unwrap(),
-            supported,
+            pki: global_pki_verifier(),
+            supported: &GLOBAL_SUPPORTED_ALGORITHMS,
         }
     }
 }
@@ -260,7 +278,7 @@ impl ServerCertVerifier for DefaultTlsVerifier {
                 message,
                 cert,
                 dss,
-                &self.supported,
+                self.supported,
             );
         }
         self.pki.verify_tls12_signature(message, cert, dss)
@@ -279,7 +297,7 @@ impl ServerCertVerifier for DefaultTlsVerifier {
                 message,
                 cert,
                 dss,
-                &self.supported,
+                self.supported,
             );
         }
         self.pki.verify_tls13_signature(message, cert, dss)
@@ -295,11 +313,7 @@ pub struct NoHostnameTlsVerifier(Arc<WebPkiServerVerifier>);
 
 impl NoHostnameTlsVerifier {
     pub fn new() -> Self {
-        Self(
-            WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-                .build()
-                .unwrap(),
-        )
+        Self(global_pki_verifier())
     }
 }
 

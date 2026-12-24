@@ -325,7 +325,11 @@ impl MuxSession {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let tx = self.tx.clone();
                     handle.spawn(async move {
-                        let _ = tx.send(frame).await;
+                        let _ = tokio::time::timeout(
+                            SESSION_SEND_TIMEOUT,
+                            tx.send(frame),
+                        )
+                        .await;
                     });
                 }
             }
