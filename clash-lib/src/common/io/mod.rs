@@ -4,7 +4,7 @@ use std::{
     io,
     mem::MaybeUninit,
     pin::Pin,
-    sync::{Mutex, OnceLock},
+    sync::{LazyLock, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -81,15 +81,17 @@ impl From<std::io::Error> for CopyBidirectionalError {
 /// round-trip; recycling them avoids an allocator call and a memset of
 /// `tcp-buffer-size` bytes on every new connection.
 ///
-/// `MAX_PER_SIZE` bounds live retention for a single buffer size (128 x 32 KiB
-/// = 4 MiB, but only after a burst of >64 concurrent flows), `MAX_BYTES` is the
-/// global retention budget, and buffers larger than `MAX_POOLED_BYTES` (e.g.
-/// the 64 KiB default in tests) are never pooled so memory stays modest.
-const COPY_BUF_POOL_MAX_PER_SIZE: usize = 128;
-const COPY_BUF_POOL_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// `MAX_PER_SIZE` bounds live retention for a single buffer size (32 x 32 KiB
+/// = 1 MiB), `MAX_BYTES` is the global retention budget (accounted by capacity,
+/// since truncating a reused buffer does not shrink its allocation), and
+/// buffers larger than `MAX_POOLED_BYTES` (e.g. the 64 KiB default in tests)
+/// are never pooled so memory stays modest on the low-RAM router.
+const COPY_BUF_POOL_MAX_PER_SIZE: usize = 32;
+const COPY_BUF_POOL_MAX_BYTES: usize = 1024 * 1024;
 const COPY_BUF_POOL_MAX_POOLED_BYTES: usize = 64 * 1024;
 
-static COPY_BUF_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+static COPY_BUF_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Exclusive lease of a zero-initialised copy buffer.  Returned to
 /// [`COPY_BUF_POOL`] on drop.
@@ -102,8 +104,7 @@ impl BufferLease {
     fn acquire(size: usize) -> Result<Self, std::io::Error> {
         if size > 0
             && size <= COPY_BUF_POOL_MAX_POOLED_BYTES
-            && let Some(pool) = COPY_BUF_POOL.get()
-            && let Ok(mut pool) = pool.lock()
+            && let Ok(mut pool) = COPY_BUF_POOL.lock()
         {
             // Prefer an exact-size buffer, otherwise reuse a larger one (it
             // is truncated below; all bytes of the returned prefix were
@@ -149,19 +150,17 @@ impl Drop for BufferLease {
         if len == 0 || len > COPY_BUF_POOL_MAX_POOLED_BYTES {
             return;
         }
-        if let Some(pool) = COPY_BUF_POOL.get()
-            && let Ok(mut pool) = pool.lock()
-        {
+        if let Ok(mut pool) = COPY_BUF_POOL.lock() {
             let mut exact_count = 0usize;
             let mut total_bytes = 0usize;
             for b in pool.iter() {
-                total_bytes += b.len();
+                total_bytes += b.capacity();
                 if b.len() == len {
                     exact_count += 1;
                 }
             }
             if exact_count < COPY_BUF_POOL_MAX_PER_SIZE
-                && total_bytes + len <= COPY_BUF_POOL_MAX_BYTES
+                && total_bytes + buf.capacity() <= COPY_BUF_POOL_MAX_BYTES
             {
                 pool.push(buf);
             }

@@ -43,6 +43,14 @@ const STREAM_QUEUE_CAP: usize = 16;
 
 const DEFAULT_IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30;
+/// Upper bound on how long a task waits for space in the shared session
+/// write queue before giving up (stream error / failed stream open). Prevents
+/// a stalled TLS writer from hanging new connections on the pooled session.
+const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on how long the reader task waits to hand a PSH frame to one
+/// slow stream's inbox before failing that stream instead of blocking the
+/// whole multiplexed session.
+const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -240,14 +248,18 @@ impl MuxSession {
         self.active_streams.fetch_add(1, Ordering::AcqRel);
         self.clear_idle();
 
-        if self.tx.send(frames.freeze()).await.is_err() {
+        if tokio::time::timeout(SESSION_SEND_TIMEOUT, self.tx.send(frames.freeze()))
+            .await
+            .is_err()
+        {
             let _ = lock(&self.streams).remove(&sid);
             if !end.finished.swap(true, Ordering::AcqRel) {
                 self.stream_finished();
             }
+            // Timeout or closed channel (the sender's only other error).
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "anytls session closed",
+                "anytls session send failed or timed out",
             ));
         }
         Ok(MuxStream::new(Arc::clone(self), sid, srx, end))
@@ -380,7 +392,26 @@ impl MuxSession {
                 CMD_PSH => {
                     let tx = lock(&self.streams).get(&sid).map(|e| e.tx.clone());
                     if let Some(tx) = tx {
-                        let _ = tx.send(payload).await;
+                        match tokio::time::timeout(
+                            STREAM_SEND_TIMEOUT,
+                            tx.send(payload),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                // Stream was removed locally; nothing to do.
+                            }
+                            Err(_) => {
+                                // Slow consumer: fail only this stream so the
+                                // rest of the multiplexed session keeps
+                                // flowing.
+                                self.fail_stream(
+                                    sid,
+                                    "anytls stream backpressure timeout".to_string(),
+                                );
+                            }
+                        }
                     }
                 }
                 CMD_FIN => {
@@ -433,7 +464,20 @@ impl MuxSession {
                         sid,
                         0,
                     ));
-                    let _ = self.tx.send(frame).await;
+                    if let Err(mpsc::error::TrySendError::Full(frame)) =
+                        self.tx.try_send(frame)
+                    {
+                        // Never block the reader on a full writer queue; send
+                        // the heartbeat reply from a detached task instead.
+                        let tx = self.tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                SESSION_SEND_TIMEOUT,
+                                tx.send(frame),
+                            )
+                            .await;
+                        });
+                    }
                 }
                 CMD_WASTE => {}
                 _ => {
@@ -646,6 +690,7 @@ impl AsyncWrite for MuxStream {
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Ready(Ok(())) => {
                     if fin {
+                        this.fin_sent = true;
                         this.shutdown_done = true;
                     }
                 }
@@ -670,6 +715,7 @@ impl AsyncWrite for MuxStream {
                 Poll::Ready(Ok(())) => {}
             }
             if fin {
+                this.fin_sent = true;
                 this.shutdown_done = true;
                 return Poll::Ready(Ok(()));
             }
@@ -712,11 +758,13 @@ impl AsyncWrite for MuxStream {
             take: 0,
             fin: true,
         });
-        this.fin_sent = true;
+        // Do not set `fin_sent` until the pending send actually completes, so
+        // dropping the stream while it is pending still sends FIN via Drop.
         match this.poll_pending(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Ready(Ok(())) => {
+                this.fin_sent = true;
                 this.shutdown_done = true;
                 Poll::Ready(Ok(()))
             }
@@ -754,8 +802,8 @@ pub(super) struct SessionPool {
 
 fn effective_secs(v: Option<u64>, default: u64) -> u64 {
     match v {
-        Some(v) if v > 5 => v,
-        _ => default,
+        Some(0) | None => default,
+        Some(v) => v,
     }
 }
 
@@ -780,7 +828,7 @@ impl SessionPool {
                 next_seq: 0,
             }),
             idle_timeout: timeout,
-            min_idle: min_idle.unwrap_or(0) as usize,
+            min_idle: min_idle.unwrap_or(0).min(usize::MAX as u64) as usize,
             check_interval: check,
         });
         Self::spawn_cleanup(Arc::clone(&pool));
@@ -866,7 +914,7 @@ impl SessionPool {
                     .unwrap_or(false);
                 // The first `min_idle` newest sessions are always kept and
                 // have their idle timer refreshed.
-                let protected = total - i <= self.min_idle;
+                let protected = i < self.min_idle;
                 if session.is_closed() || (expired && !protected) {
                     to_close.push(session);
                 } else {

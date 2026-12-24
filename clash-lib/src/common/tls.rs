@@ -162,21 +162,54 @@ pub fn build_tls_client_config(
     }
 }
 
+/// Normalise a certificate fingerprint: trim whitespace, drop an optional
+/// `sha256:` prefix, remove `:`/`-` separators and lowercase the hex digits.
+fn normalize_fingerprint(fp: &str) -> String {
+    let fp = fp.trim();
+    let fp = fp
+        .strip_prefix("sha256:")
+        .or_else(|| fp.strip_prefix("SHA256:"))
+        .unwrap_or(fp);
+    fp.chars()
+        .filter(|c| *c != ':' && *c != '-')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct DefaultTlsVerifier {
     fingerprint: Option<String>,
     skip: bool,
     pki: Arc<WebPkiServerVerifier>,
+    /// Supported signature schemes of the active crypto provider, used to
+    /// verify the handshake transcript signature whenever webpki chain
+    /// verification is bypassed (`skip` or certificate pinning).
+    supported: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl DefaultTlsVerifier {
     pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
+        let supported = rustls::crypto::CryptoProvider::get_default()
+            .map(|p| p.signature_verification_algorithms)
+            .unwrap_or_else(|| {
+                #[cfg(feature = "ring")]
+                {
+                    rustls::crypto::ring::default_provider()
+                        .signature_verification_algorithms
+                }
+                #[cfg(not(feature = "ring"))]
+                {
+                    rustls::crypto::aws_lc_rs::default_provider()
+                        .signature_verification_algorithms
+                }
+            });
         Self {
-            fingerprint,
+            fingerprint: fingerprint.as_deref().map(normalize_fingerprint),
             skip,
             pki: WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
                 .build()
                 .unwrap(),
+            supported,
         }
     }
 }
@@ -220,7 +253,15 @@ impl ServerCertVerifier for DefaultTlsVerifier {
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         if self.skip || self.fingerprint.is_some() {
-            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
+            // Bypass chain/name validation only, but still prove possession of
+            // the pinned certificate's private key over the handshake
+            // transcript.
+            return rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.supported,
+            );
         }
         self.pki.verify_tls12_signature(message, cert, dss)
     }
@@ -232,7 +273,14 @@ impl ServerCertVerifier for DefaultTlsVerifier {
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         if self.skip || self.fingerprint.is_some() {
-            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
+            // See verify_tls12_signature: chain validation is bypassed, the
+            // handshake signature is still verified with the leaf public key.
+            return rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.supported,
+            );
         }
         self.pki.verify_tls13_signature(message, cert, dss)
     }
