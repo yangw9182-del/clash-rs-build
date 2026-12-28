@@ -87,6 +87,10 @@ pub enum OutboundProxyProtocol {
     #[serde(rename = "tailscale")]
     #[cfg(feature = "tailscale")]
     Tailscale(OutboundTailscale),
+    #[serde(rename = "next-v1")]
+    NextV1(OutboundNextV1),
+    #[serde(rename = "next-v2")]
+    NextV2(OutboundNextV2),
 }
 
 impl OutboundProxyProtocol {
@@ -118,6 +122,8 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::ShadowQuic(sq) => &sq.common_opts.name,
             #[cfg(feature = "tailscale")]
             OutboundProxyProtocol::Tailscale(ts) => &ts.name,
+            OutboundProxyProtocol::NextV1(nv) => &nv.common_opts.name,
+            OutboundProxyProtocol::NextV2(nv) => &nv.name,
         }
     }
 }
@@ -165,6 +171,8 @@ impl Display for OutboundProxyProtocol {
             OutboundProxyProtocol::ShadowQuic(_) => write!(f, "ShadowQUIC"),
             #[cfg(feature = "tailscale")]
             OutboundProxyProtocol::Tailscale(_) => write!(f, "Tailscale"),
+            OutboundProxyProtocol::NextV1(_) => write!(f, "NextV1"),
+            OutboundProxyProtocol::NextV2(_) => write!(f, "NextV2"),
         }
     }
 }
@@ -315,6 +323,91 @@ pub struct OutboundAnytls {
     /// File path or inline PEM client private key for mTLS.
     /// Must be set together with `tls-cert`.
     pub tls_key: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundNextV1 {
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    pub password: String,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(alias = "sni")]
+    pub servername: Option<String>,
+    pub alpn: Option<Vec<String>>,
+    pub skip_cert_verify: Option<bool>,
+    pub client_fingerprint: Option<String>,
+    /// File path or inline PEM trusted server CA bundle.
+    pub ca: Option<String>,
+    /// File path or inline PEM client certificate for mTLS.
+    pub certificate: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    pub private_key: Option<String>,
+    #[serde(default = "default_bool_true")]
+    pub udp: bool,
+    pub padding_min: Option<u16>,
+    pub padding_max: Option<u16>,
+    pub udp_association_idle_timeout: Option<u64>,
+    pub udp_association_limit: Option<u64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundNextV2Endpoint {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub id: String,
+    pub server: String,
+    pub port: u16,
+    pub role: Option<String>,
+    pub family: Option<String>,
+    pub priority: Option<u32>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct OutboundNextV2Policy {
+    pub mode: Option<String>,
+    pub attempt_delay_ms: Option<u64>,
+    pub family_grace_ms: Option<u64>,
+    pub overseas_grace_ms: Option<u64>,
+    pub handshake_timeout_ms: Option<u64>,
+    pub dns_budget_ms: Option<u64>,
+    pub failure_threshold: Option<u32>,
+    pub failure_window: Option<u64>,
+    pub failure_percent: Option<u32>,
+    pub cooldown_seconds: Option<u64>,
+    pub recovery_successes: Option<u32>,
+    pub recovery_observe_seconds: Option<u64>,
+    pub probe_interval_seconds: Option<u64>,
+    pub probe_url: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundNextV2 {
+    pub name: String,
+    #[serde(alias = "dialer-proxy")]
+    pub connect_via: Option<String>,
+    pub endpoints: Vec<OutboundNextV2Endpoint>,
+    pub password: String,
+    #[serde(default)]
+    pub tls: bool,
+    pub servername: Option<String>,
+    pub alpn: Option<Vec<String>>,
+    pub skip_cert_verify: Option<bool>,
+    pub client_fingerprint: Option<String>,
+    pub ca: Option<String>,
+    pub certificate: Option<String>,
+    pub private_key: Option<String>,
+    #[serde(default = "default_bool_true")]
+    pub udp: bool,
+    pub padding_min: Option<u16>,
+    pub padding_max: Option<u16>,
+    pub udp_association_idle_timeout: Option<u64>,
+    pub udp_association_limit: Option<u64>,
+    pub policy: Option<OutboundNextV2Policy>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]

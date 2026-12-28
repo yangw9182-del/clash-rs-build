@@ -101,8 +101,8 @@ impl OutboundHandler for Handler {
                 proxy.connect_stream(sess, resolver).await
             }
             _ => {
-                let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(DirectConnector::new());
+                let mut connector: Arc<dyn RemoteConnector> =
+                    Arc::new(DirectConnector::new());
                 let (proxies, last) = proxies.split_at(proxies.len() - 1);
                 for proxy in proxies {
                     debug!(
@@ -111,7 +111,7 @@ impl OutboundHandler for Handler {
                         proxy.name()
                     );
                     connector =
-                        Box::new(ProxyConnector::new(proxy.clone(), connector));
+                        Arc::new(ProxyConnector::new(proxy.clone(), connector));
                 }
 
                 debug!("relay `{}` via proxy `{}`", self.name(), last[0].name());
@@ -146,8 +146,8 @@ impl OutboundHandler for Handler {
                 proxy.connect_datagram(sess, resolver).await
             }
             _ => {
-                let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(DirectConnector::new());
+                let mut connector: Arc<dyn RemoteConnector> =
+                    Arc::new(DirectConnector::new());
                 let (proxies, last) = proxies.split_at(proxies.len() - 1);
                 for proxy in proxies {
                     debug!(
@@ -156,7 +156,7 @@ impl OutboundHandler for Handler {
                         proxy.name()
                     );
                     connector =
-                        Box::new(ProxyConnector::new(proxy.clone(), connector));
+                        Arc::new(ProxyConnector::new(proxy.clone(), connector));
                 }
 
                 debug!("relay `{}` via proxy `{}`", self.name(), last[0].name());

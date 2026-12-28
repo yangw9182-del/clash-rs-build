@@ -41,7 +41,7 @@ use crate::{
         direct::{self},
         fallback,
         group::smart,
-        hysteria2, loadbalance, reject, relay,
+        hysteria2, loadbalance, nextv1, reject, relay,
         selector::{self, ThreadSafeSelectorControl},
         socks, trojan, urltest,
         utils::{DirectConnector, OutboundHandlerRegistry, ProxyConnector},
@@ -367,7 +367,7 @@ impl OutboundManager {
                     connectors.entry(connector_name).or_insert_with(|| {
                         Arc::new(ProxyConnector::new(
                             outbound,
-                            Box::new(DirectConnector::new()),
+                            Arc::new(DirectConnector::new()),
                         ))
                     });
                 handler.register_connector(connector.clone()).await;
@@ -556,6 +556,30 @@ impl OutboundManager {
                         .inspect_err(|e| {
                             error!(
                                 "failed to load tailscale outbound {}: {}",
+                                name, e
+                            );
+                        })
+                        .ok()
+                }
+                OutboundProxyProtocol::NextV1(v) => {
+                    let name = v.common_opts.name.clone();
+                    v.try_into()
+                        .map(|x: nextv1::Handler| Arc::new(x) as _)
+                        .inspect_err(|e| {
+                            error!(
+                                "failed to load next-v1 outbound {}: {}",
+                                name, e
+                            );
+                        })
+                        .ok()
+                }
+                OutboundProxyProtocol::NextV2(v) => {
+                    let name = v.name.clone();
+                    v.try_into()
+                        .map(|x: nextv1::Handler| Arc::new(x) as _)
+                        .inspect_err(|e| {
+                            error!(
+                                "failed to load next-v2 outbound {}: {}",
                                 name, e
                             );
                         })

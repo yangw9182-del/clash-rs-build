@@ -45,6 +45,14 @@ pub trait RemoteConnector: Send + Sync + Debug {
         iface: Option<&OutboundInterface>,
         packet_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram>;
+
+    /// Returns an owned handle to this connector when it can be cloned into an
+    /// `Arc`. Outbounds whose background tasks need to keep dialing through the
+    /// connector chain passed to `connect_*_with_connector` use this to keep
+    /// the chain alive past the call.
+    fn try_clone_arc(&self) -> Option<Arc<dyn RemoteConnector>> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -123,18 +131,21 @@ impl RemoteConnector for DirectConnector {
         let dgram = InstrumentedDatagramWrapper::new(dgram);
         Ok(Box::new(dgram))
     }
+
+    fn try_clone_arc(&self) -> Option<Arc<dyn RemoteConnector>> {
+        Some(GLOBAL_DIRECT_CONNECTOR.clone())
+    }
 }
 
 pub struct ProxyConnector {
     proxy: AnyOutboundHandler,
-    connector: Box<dyn RemoteConnector>,
+    connector: Arc<dyn RemoteConnector>,
 }
 
 impl ProxyConnector {
     pub fn new(
         proxy: AnyOutboundHandler,
-        // TODO: make this Arc
-        connector: Box<dyn RemoteConnector>,
+        connector: Arc<dyn RemoteConnector>,
     ) -> Self {
         Self { proxy, connector }
     }
@@ -212,5 +223,12 @@ impl RemoteConnector for ProxyConnector {
         let stream = InstrumentedDatagramWrapper::new(s);
         stream.append_to_chain(self.proxy.name()).await;
         Ok(Box::new(stream))
+    }
+
+    fn try_clone_arc(&self) -> Option<Arc<dyn RemoteConnector>> {
+        Some(Arc::new(ProxyConnector {
+            proxy: self.proxy.clone(),
+            connector: self.connector.clone(),
+        }))
     }
 }

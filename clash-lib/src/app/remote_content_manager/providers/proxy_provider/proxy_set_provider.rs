@@ -25,7 +25,7 @@ use crate::{
     proxy::{
         AnyOutboundHandler, anytls,
         direct::{self},
-        hysteria2, reject, socks, trojan,
+        hysteria2, nextv1, reject, socks, trojan,
         utils::{
             DirectConnector, OutboundHandlerRegistry, ProxyConnector,
             RemoteConnector,
@@ -129,7 +129,7 @@ impl ProxySetProvider {
                                         .or_insert_with(|| {
                                             Arc::new(ProxyConnector::new(
                                                 outbound,
-                                                Box::new(DirectConnector::new()),
+                                                Arc::new(DirectConnector::new()),
                                             ))
                                         });
                                     handler
@@ -264,6 +264,14 @@ impl ProxySetProvider {
                                     tscfg.resolve_state_dir(cwd);
                                 }
                                 let h: tailscale::Handler = tscfg.try_into()?;
+                                Ok(Arc::new(h) as _)
+                            }
+                            OutboundProxyProtocol::NextV1(nv) => {
+                                let h: nextv1::Handler = nv.try_into()?;
+                                Ok(Arc::new(h) as _)
+                            }
+                            OutboundProxyProtocol::NextV2(nv) => {
+                                let h: nextv1::Handler = nv.try_into()?;
                                 Ok(Arc::new(h) as _)
                             }
                         }

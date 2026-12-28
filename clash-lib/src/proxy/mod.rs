@@ -51,6 +51,7 @@ mod dns_hijack;
 pub mod anytls;
 pub mod converters;
 pub mod hysteria2;
+pub mod nextv1;
 #[cfg(feature = "shadowquic")]
 pub mod shadowquic;
 #[cfg(feature = "shadowsocks")]
@@ -210,6 +211,9 @@ pub enum OutboundType {
     Smart,
     Fallback,
 
+    NextV1,
+    NextV2,
+
     Direct,
     Reject,
 }
@@ -238,6 +242,9 @@ impl Display for OutboundType {
             OutboundType::LoadBalance => write!(f, "LoadBalance"),
             OutboundType::Smart => write!(f, "Smart"),
             OutboundType::Fallback => write!(f, "Fallback"),
+
+            OutboundType::NextV1 => write!(f, "NextV1"),
+            OutboundType::NextV2 => write!(f, "NextV2"),
 
             OutboundType::Direct => write!(f, "Direct"),
             OutboundType::Reject => write!(f, "Reject"),

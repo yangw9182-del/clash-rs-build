@@ -2,6 +2,7 @@ pub mod anytls;
 pub mod hysteria2;
 #[cfg(feature = "naive")]
 pub mod naive;
+pub mod nextv1;
 #[cfg(feature = "shadowquic")]
 pub mod shadowquic;
 #[cfg(feature = "shadowsocks")]
