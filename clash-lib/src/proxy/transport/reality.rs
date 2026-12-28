@@ -55,7 +55,12 @@ impl Client {
         let reality = RealityConfig::new(self.public_key, self.short_id.clone())
             .map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
-            })?;
+            })?
+            // Xray REALITY servers validate the client version embedded in the
+            // session_id against MinClientVer/MaxClientVer.  The Rust default of
+            // [0, 0, 0] is rejected by servers configured with a minimum version;
+            // advertise a modern Xray-compatible version instead.
+            .with_client_version([25, 12, 31]);
 
         let tls_config = ClientConfig::builder()
             .with_root_certificates(self.roots.get_or_init(init_roots).clone())
