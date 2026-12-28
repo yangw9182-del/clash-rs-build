@@ -303,12 +303,12 @@ impl EnhancedResolver {
             lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(1024))),
             policy: if !cfg.nameserver_policy.is_empty() {
                 let mut p = trie::StringTrie::new();
-                for (domain, ns) in &cfg.nameserver_policy {
+                for (domain, servers) in &cfg.nameserver_policy {
                     p.insert(
                         domain.as_str(),
                         Arc::new(
                             make_clients(
-                                vec![ns.to_owned()],
+                                servers.to_owned(),
                                 Some(default_resolver.clone()),
                                 outbounds.clone(),
                                 edns_client_subnet.clone(),
@@ -1597,7 +1597,7 @@ mod tests {
         };
 
         let mut nameserver_policy = HashMap::new();
-        nameserver_policy.insert("policy.example.com".to_string(), ns_policy);
+        nameserver_policy.insert("policy.example.com".to_string(), vec![ns_policy]);
 
         let config = Config {
             enable: true,

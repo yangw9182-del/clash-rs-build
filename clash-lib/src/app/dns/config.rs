@@ -66,7 +66,7 @@ pub struct Config {
     pub store_fake_ip: bool,
     pub store_smart_stats: bool,
     pub hosts: Option<trie::StringTrie<IpAddr>>,
-    pub nameserver_policy: HashMap<String, NameServer>,
+    pub nameserver_policy: HashMap<String, Vec<NameServer>>,
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     pub fw_mark: Option<SocketMark>,
     pub respect_rules: bool,
@@ -84,7 +84,7 @@ impl Config {
                 .chain(&mut self.nameserver)
                 .chain(&mut self.fallback)
                 .chain(self.proxy_server_nameserver.iter_mut().flatten())
-                .chain(self.nameserver_policy.values_mut())
+                .chain(self.nameserver_policy.values_mut().flatten())
             {
                 server.interface.get_or_insert_with(|| interface.clone());
             }
@@ -202,13 +202,17 @@ impl Config {
     }
 
     pub fn parse_nameserver_policy(
-        policy_map: &HashMap<String, String>,
-    ) -> Result<HashMap<String, NameServer>, Error> {
+        policy_map: &HashMap<String, Vec<String>>,
+    ) -> Result<HashMap<String, Vec<NameServer>>, Error> {
         let mut policy = HashMap::new();
 
-        for (domain, server) in policy_map {
-            let nameservers =
-                Config::parse_nameserver(std::slice::from_ref(server))?;
+        for (domain, servers) in policy_map {
+            let nameservers = Config::parse_nameserver(servers)?;
+            if nameservers.is_empty() {
+                return Err(Error::InvalidConfig(format!(
+                    "DNS ResolverRule for domain {domain} has no usable nameserver"
+                )));
+            }
 
             let (_, valid) = trie::valid_and_split_domain(domain);
             if !valid {
@@ -216,7 +220,7 @@ impl Config {
                     "DNS ResolverRule invalid domain: {domain}"
                 )));
             }
-            policy.insert(domain.into(), nameservers[0].clone());
+            policy.insert(domain.into(), nameservers);
         }
         Ok(policy)
     }
@@ -548,7 +552,7 @@ mod tests {
             default_nameserver: vec![server.clone()],
             fallback: vec![server.clone()],
             proxy_server_nameserver: Some(vec![server.clone()]),
-            nameserver_policy: HashMap::from([("example.org".into(), server)]),
+            nameserver_policy: HashMap::from([("example.org".into(), vec![server])]),
             ..Config::default()
         };
         cfg.inherit_interface(None);
@@ -558,7 +562,7 @@ mod tests {
             &cfg.default_nameserver[0],
             &cfg.fallback[0],
             &cfg.proxy_server_nameserver.as_ref().unwrap()[0],
-            &cfg.nameserver_policy["example.org"],
+            &cfg.nameserver_policy["example.org"][0],
         ] {
             assert_eq!(ns.interface.as_ref().unwrap().name, "detected");
         }

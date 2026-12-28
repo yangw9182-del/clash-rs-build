@@ -24,6 +24,39 @@ where
     }
 }
 
+/// Accepts both the legacy single-string and the mihomo list form for each
+/// `nameserver-policy` entry.
+pub fn deserialize_nameserver_policy<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::HashMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Servers {
+        Single(String),
+        List(Vec<String>),
+    }
+
+    let raw =
+        std::collections::HashMap::<String, Servers>::deserialize(deserializer)?;
+    let mut policy = std::collections::HashMap::with_capacity(raw.len());
+    for (domain, servers) in raw {
+        let list = match servers {
+            Servers::Single(server) => vec![server],
+            Servers::List(list) => list,
+        };
+        if list.is_empty() {
+            return Err(serde::de::Error::custom(format!(
+                "nameserver-policy entry '{domain}' must contain at least one nameserver"
+            )));
+        }
+        policy.insert(domain, list);
+    }
+    Ok(policy)
+}
+
 pub fn deserialize_u64<'de, T, D>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,

@@ -718,8 +718,13 @@ pub struct DNS {
     pub default_nameserver: Vec<String>,
     /// Proxy server nameservers, used to resolve proxy server hostnames
     pub proxy_server_nameserver: Vec<String>,
-    /// Lookup domains via specific nameservers
-    pub nameserver_policy: HashMap<String, String>,
+    /// Lookup domains via specific nameservers. Each entry accepts either a
+    /// single server string or a list of servers (mihomo-compatible).
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_nameserver_policy"
+    )]
+    pub nameserver_policy: HashMap<String, Vec<String>>,
     /// Configure EDNS Client Subnet information to send with upstream queries
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     /// When true, upstream DNS queries from `nameserver`, `fallback` and
@@ -944,6 +949,27 @@ mod tests {
         "#;
         let c = cfg.parse::<Config>().expect("should parse");
         assert_eq!(c.port, Some(Port(9090)));
+    }
+
+    #[test]
+    fn nameserver_policy_accepts_string_and_list() {
+        let cfg = r#"
+        dns:
+          nameserver-policy:
+            '+.legacy.example':
+              - https://1.1.1.1/dns-query
+            '+.single.example': 8.8.8.8
+        "#;
+        let parsed = cfg.parse::<Config>().expect("should parse");
+        let policy = &parsed.dns.nameserver_policy;
+        assert_eq!(
+            policy["+.legacy.example"],
+            vec!["https://1.1.1.1/dns-query"]
+        );
+        assert_eq!(policy["+.single.example"], vec!["8.8.8.8"]);
+
+        let empty = "dns:\n  nameserver-policy:\n    '+.bad.example': []\n";
+        assert!(empty.parse::<Config>().is_err());
     }
 
     #[test]
