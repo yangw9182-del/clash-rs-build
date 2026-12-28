@@ -22,6 +22,7 @@ aws-lc-rs = [
     "wind-tuic?/aws-lc-rs",
 ]
 ring = [
+    "dep:ring",
     "rustls/ring",
     "quinn-proto/ring",
     "quinn/rustls-ring",
@@ -132,6 +133,7 @@ sha2 = "0.11"
 md-5 = "0.11"
 chacha20poly1305 = "0.11"
 aead = { version = "0.5", features = ["std"] }
+ring = { version = "0.17", optional = true }
 aes = "0.9"
 blake3 = { version = "1", optional = true }
 aes-gcm = "0.11"

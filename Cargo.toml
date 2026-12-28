@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 
+exclude = ["vendor"]
 members = [
     "clash-bin",
     "clash-lib",
@@ -46,7 +47,7 @@ redundant_clone = "deny"
 needless_collect = "deny"
 
 [patch.crates-io]
-rustls = { git = "https://github.com/Watfaq/rustls.git", branch = "watfaq/0.23.46" }
+rustls = { path = "vendor/rustls" }
 tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "watfaq/0.26.4" }
 # tailscale-rs 0.6.1 from git, until the next tailscale release:
 # - 2c67f76: ts_netmon re-exports PlatformMon on iOS, where it does not exist.

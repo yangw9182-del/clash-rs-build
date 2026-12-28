@@ -121,7 +121,7 @@ pub async fn open_stream(
     let HandshakeResult { c2s, s2c, .. } = hs;
 
     let (mut remote_read, mut remote_write) = tokio::io::split(tls);
-    let (app_stream, relay_stream) = tokio::io::duplex(16 * 1024);
+    let (app_stream, relay_stream) = tokio::io::duplex(64 * 1024);
     let (mut relay_read, mut relay_write) = tokio::io::split(relay_stream);
 
     let cancel = CancellationToken::new();
@@ -130,7 +130,11 @@ pub async fn open_stream(
 
     let name_w = name.clone();
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
+        // Read up to MAX_DATA_LEN per iteration: one record per 32 KiB instead
+        // of per 4 KiB, so far fewer schedule points and TLS writes per MB.
+        let mut buf = vec![0u8; MAX_DATA_LEN];
+        // Batched outgoing frames: one `write_all` per read, no per-record Vec.
+        let mut out = Vec::with_capacity(MAX_DATA_LEN + 4096);
         let mut cipher = c2s;
         loop {
             tokio::select! {
@@ -146,42 +150,42 @@ pub async fn open_stream(
                     };
                     if n == 0 {
                         // Local side closed: send EOS and stop writing.
-                        if let Err(err) = write_record(
-                            &mut cipher,
-                            &mut remote_write,
-                            CMD_EOS,
-                            &[],
-                            padding_min,
-                            padding_max,
-                        )
-                        .await
+                        out.clear();
+                        if cipher
+                            .encode_append(
+                                &mut out, CMD_EOS, &[], padding_min, padding_max,
+                            )
+                            .is_ok()
+                            && remote_write.write_all(&out).await.is_err()
                         {
-                            debug!("next-v1 {} send EOS failed: {}", name_w, err);
+                            debug!("next-v1 {} send EOS failed", name_w);
                         }
                         let _ = remote_write.flush().await;
                         break;
                     }
+                    out.clear();
                     let mut off = 0usize;
                     let mut failed = false;
                     while off < n {
                         let end = (off + MAX_DATA_LEN).min(n);
-                        if let Err(err) = write_record(
-                            &mut cipher,
-                            &mut remote_write,
+                        if let Err(err) = cipher.encode_append(
+                            &mut out,
                             CMD_DATA,
                             &buf[off..end],
                             padding_min,
                             padding_max,
-                        )
-                        .await
-                        {
-                            debug!("next-v1 {} send DATA failed: {}", name_w, err);
+                        ) {
+                            debug!("next-v1 {} encode DATA failed: {}", name_w, err);
                             failed = true;
                             break;
                         }
                         off = end;
                     }
                     if failed {
+                        break;
+                    }
+                    if let Err(err) = remote_write.write_all(&out).await {
+                        debug!("next-v1 {} send DATA failed: {}", name_w, err);
                         break;
                     }
                 }
@@ -240,18 +244,6 @@ pub async fn open_stream(
     });
 
     Ok(Box::new(app_stream))
-}
-
-async fn write_record<W: AsyncWrite + Unpin>(
-    cipher: &mut RecordCipher,
-    writer: &mut W,
-    cmd: u8,
-    payload: &[u8],
-    pad_min: u16,
-    pad_max: u16,
-) -> io::Result<()> {
-    let frame = cipher.encode(cmd, payload, pad_min, pad_max)?;
-    writer.write_all(&frame).await
 }
 
 #[cfg(test)]

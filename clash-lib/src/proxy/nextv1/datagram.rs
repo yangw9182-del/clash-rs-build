@@ -252,27 +252,54 @@ async fn open_association(
     let pad_max = params.padding_max;
     tokio::spawn(async move {
         let mut cipher = c2s;
-        while let Some(data) = rx.recv().await {
-            if data.len() > MAX_DATA_LEN {
-                continue;
-            }
-            let frame = match cipher.encode(CMD_DATA, &data, pad_min, pad_max) {
-                Ok(f) => f,
-                Err(err) => {
-                    debug!("next-v1 {} UDP encode failed: {}", name, err);
-                    break;
-                }
-            };
-            if let Err(err) = remote_write.write_all(&frame).await {
-                debug!("next-v1 {} UDP write failed: {}", name, err);
+        let mut out = Vec::with_capacity(MAX_DATA_LEN + 4096);
+        let mut failed = false;
+        'outer: while let Some(data) = rx.recv().await {
+            out.clear();
+            if data.len() <= MAX_DATA_LEN
+                && let Err(err) =
+                    cipher.encode_append(&mut out, CMD_DATA, &data, pad_min, pad_max)
+            {
+                debug!("next-v1 {} UDP encode failed: {}", name, err);
                 break;
             }
-            let _ = remote_write.flush().await;
+            // Coalesce any datagrams already queued, then flush once per batch
+            // instead of once per packet.
+            while let Ok(next) = rx.try_recv() {
+                if next.len() <= MAX_DATA_LEN
+                    && let Err(err) = cipher.encode_append(
+                        &mut out, CMD_DATA, &next, pad_min, pad_max,
+                    )
+                {
+                    debug!("next-v1 {} UDP encode failed: {}", name, err);
+                    failed = true;
+                    break 'outer;
+                }
+                if out.len() >= 64 * 1024 {
+                    break;
+                }
+            }
+            if !out.is_empty()
+                && let Err(err) = remote_write.write_all(&out).await
+            {
+                debug!("next-v1 {} UDP write failed: {}", name, err);
+                failed = true;
+                break;
+            }
+            if !out.is_empty() {
+                let _ = remote_write.flush().await;
+            }
         }
         // Local side closed: send EOS best effort.
-        if let Ok(frame) = cipher.encode(CMD_EOS, &[], pad_min, pad_max) {
-            let _ = remote_write.write_all(&frame).await;
-            let _ = remote_write.flush().await;
+        if !failed {
+            out.clear();
+            if cipher
+                .encode_append(&mut out, CMD_EOS, &[], pad_min, pad_max)
+                .is_ok()
+            {
+                let _ = remote_write.write_all(&out).await;
+                let _ = remote_write.flush().await;
+            }
         }
         let _ = remote_write.shutdown().await;
     });

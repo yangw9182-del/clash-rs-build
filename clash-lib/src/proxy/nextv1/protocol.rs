@@ -6,11 +6,8 @@
 
 use std::{io, net::IpAddr};
 
-use chacha20poly1305::{
-    ChaCha20Poly1305,
-    aead::{Aead as _, Payload},
-};
 use hmac::{Hmac, KeyInit as _, Mac};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -271,9 +268,12 @@ fn cmd_payload_limit(cmd: u8) -> io::Result<usize> {
 /// One direction of the encrypted record stream. Each direction owns its own
 /// key, 4-byte domain-separation tag, and monotonically increasing counter.
 pub struct RecordCipher {
-    cipher: ChaCha20Poly1305,
+    /// ChaCha20-Poly1305 from `ring` (ARMv7 NEON asm on 32-bit ARM).
+    key: LessSafeKey,
     tag: [u8; 4],
     counter: u64,
+    /// Reusable receive buffer so `read_record` does not allocate per record.
+    recv_buf: Vec<u8>,
 }
 
 impl std::fmt::Debug for RecordCipher {
@@ -286,34 +286,34 @@ impl std::fmt::Debug for RecordCipher {
 
 impl RecordCipher {
     pub fn new(key: &Key32, tag: [u8; 4]) -> Self {
-        let cipher = ChaCha20Poly1305::new_from_slice(key)
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
             .expect("chacha20poly1305 accepts 32-byte keys");
         Self {
-            cipher,
+            key: LessSafeKey::new(unbound),
             tag,
             counter: 0,
+            recv_buf: Vec::new(),
         }
     }
 
-    fn nonce(
-        &self,
-        counter: u64,
-    ) -> chacha20poly1305::aead::Nonce<ChaCha20Poly1305> {
+    fn nonce(&self, counter: u64) -> Nonce {
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&self.tag);
         nonce[4..].copy_from_slice(&counter.to_be_bytes());
-        chacha20poly1305::aead::Nonce::<ChaCha20Poly1305>::try_from(&nonce[..])
-            .expect("nonce is 12 bytes")
+        Nonce::assume_unique_for_key(nonce)
     }
 
-    /// Encrypts one record and advances the write counter.
-    pub fn encode(
+    /// Appends one encrypted record (frame) to `out`, and advances the write
+    /// counter. `out` is appended to, so a batch of records can be built in a
+    /// single buffer and flushed with one `write_all`.
+    pub fn encode_append(
         &mut self,
+        out: &mut Vec<u8>,
         cmd: u8,
         payload: &[u8],
         pad_min: u16,
         pad_max: u16,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<()> {
         validate_padding(pad_min, pad_max)?;
         let limit = cmd_payload_limit(cmd)?;
         if payload.len() > limit {
@@ -339,51 +339,71 @@ impl RecordCipher {
             })?;
 
         let hdr = (total as u16).to_be_bytes();
-        let mut pt = Vec::with_capacity(total - AEAD_TAG_LEN);
-        pt.push(cmd);
-        pt.push(0); // flags
-        pt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        pt.extend_from_slice(&pad_len.to_be_bytes());
-        pt.extend_from_slice(payload);
+        let start = out.len();
+        out.reserve(total + RECORD_HEADER_LEN);
+        out.extend_from_slice(&hdr);
+        out.push(cmd);
+        out.push(0); // flags
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&pad_len.to_be_bytes());
+        out.extend_from_slice(payload);
         if pad_len > 0 {
-            let mut padding = vec![0u8; pad_len as usize];
-            rand::fill(&mut padding[..]);
-            pt.extend_from_slice(&padding);
+            let pad_start = out.len();
+            out.resize(pad_start + pad_len as usize, 0);
+            rand::fill(&mut out[pad_start..]);
         }
 
+        // Encrypt the plaintext body (out[start+2..]) in place, then append
+        // the authentication tag. No per-record allocation or copy.
         let nonce = self.nonce(self.counter);
-        let ct = self
-            .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: &pt,
-                    aad: &hdr,
-                },
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
+                nonce,
+                Aad::from(hdr),
+                &mut out[start + RECORD_HEADER_LEN..],
             )
             .map_err(|_| io::Error::other("next-v1 record encryption failed"))?;
-        debug_assert_eq!(ct.len(), total);
-
-        let mut frame = Vec::with_capacity(total + RECORD_HEADER_LEN);
-        frame.extend_from_slice(&hdr);
-        frame.extend_from_slice(&ct);
+        out.extend_from_slice(tag.as_ref());
+        debug_assert_eq!(out.len() - start, total + RECORD_HEADER_LEN);
         self.counter = self.counter.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Encrypts one record and advances the write counter.
+    pub fn encode(
+        &mut self,
+        cmd: u8,
+        payload: &[u8],
+        pad_min: u16,
+        pad_max: u16,
+    ) -> io::Result<Vec<u8>> {
+        let mut frame = Vec::new();
+        self.encode_append(&mut frame, cmd, payload, pad_min, pad_max)?;
         Ok(frame)
     }
 
-    /// Decrypts one complete frame (`u16be total || ciphertext`) and
-    /// advances the read counter.
-    fn decode_frame(&mut self, frame: &[u8]) -> io::Result<Record> {
-        if frame.len() < RECORD_HEADER_LEN {
+    /// Opens an in-place buffer (`hdr || ciphertext || tag`) and advances the
+    /// read counter. Returns the validated record and the plaintext length.
+    fn open_frame_in_place(
+        &mut self,
+        frame: &mut [u8],
+    ) -> io::Result<(u8, usize, usize)> {
+        if frame.len() < RECORD_HEADER_LEN + RECORD_META_LEN + AEAD_TAG_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "next-v1 record too short",
             ));
         }
-        let hdr = &frame[..RECORD_HEADER_LEN];
-        let total = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
-        let body = &frame[RECORD_HEADER_LEN..];
-        if total != body.len() || total < RECORD_META_LEN + AEAD_TAG_LEN {
+        let hdr = [frame[0], frame[1]];
+        let total = u16::from_be_bytes(hdr) as usize;
+        if total != frame.len() - RECORD_HEADER_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid next-v1 ciphertext length: {total}"),
+            ));
+        }
+        if total < RECORD_META_LEN + AEAD_TAG_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid next-v1 ciphertext length: {total}"),
@@ -391,13 +411,11 @@ impl RecordCipher {
         }
         let nonce = self.nonce(self.counter);
         let pt = self
-            .cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: body,
-                    aad: hdr,
-                },
+            .key
+            .open_in_place(
+                nonce,
+                Aad::from(hdr),
+                &mut frame[RECORD_HEADER_LEN..],
             )
             .map_err(|_| {
                 io::Error::new(
@@ -405,7 +423,8 @@ impl RecordCipher {
                     "next-v1 record authentication failed",
                 )
             })?;
-        if pt.len() < RECORD_META_LEN {
+        let pt_len = pt.len();
+        if pt_len < RECORD_META_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "next-v1 record plaintext too short",
@@ -431,15 +450,26 @@ impl RecordCipher {
             ));
         }
         if pad_len > MAX_PADDING as usize
-            || RECORD_META_LEN + plen + pad_len != pt.len()
+            || RECORD_META_LEN + plen + pad_len != pt_len
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid next-v1 record payload/padding length",
             ));
         }
-        let payload = pt[RECORD_META_LEN..RECORD_META_LEN + plen].to_vec();
         self.counter = self.counter.wrapping_add(1);
+        Ok((cmd, plen, pt_len))
+    }
+
+    /// Decrypts one complete frame (`u16be total || ciphertext`) and
+    /// advances the read counter.
+    #[cfg(test)]
+    fn decode_frame(&mut self, frame: &[u8]) -> io::Result<Record> {
+        let mut copy = frame.to_vec();
+        let (cmd, plen, _) = self.open_frame_in_place(&mut copy)?;
+        let payload =
+            copy[RECORD_HEADER_LEN + RECORD_META_LEN..RECORD_HEADER_LEN + RECORD_META_LEN + plen]
+                .to_vec();
         Ok(Record { cmd, payload })
     }
 
@@ -457,10 +487,30 @@ impl RecordCipher {
                 format!("invalid next-v1 ciphertext length: {total}"),
             ));
         }
-        let mut frame = vec![0u8; total + RECORD_HEADER_LEN];
-        frame[..RECORD_HEADER_LEN].copy_from_slice(&hdr);
-        reader.read_exact(&mut frame[RECORD_HEADER_LEN..]).await?;
-        self.decode_frame(&frame)
+        // Reuse the per-cipher receive buffer instead of allocating per record.
+        let need = total + RECORD_HEADER_LEN;
+        let mut buf = std::mem::take(&mut self.recv_buf);
+        buf.clear();
+        buf.resize(need, 0);
+        buf[..RECORD_HEADER_LEN].copy_from_slice(&hdr);
+        let res = reader.read_exact(&mut buf[RECORD_HEADER_LEN..]).await;
+        if let Err(err) = res {
+            self.recv_buf = buf;
+            return Err(err);
+        }
+        let out = self.open_frame_in_place(&mut buf);
+        let (cmd, plen, _) = match out {
+            Ok(v) => v,
+            Err(err) => {
+                self.recv_buf = buf;
+                return Err(err);
+            }
+        };
+        let payload =
+            buf[RECORD_HEADER_LEN + RECORD_META_LEN..RECORD_HEADER_LEN + RECORD_META_LEN + plen]
+                .to_vec();
+        self.recv_buf = buf;
+        Ok(Record { cmd, payload })
     }
 }
 
