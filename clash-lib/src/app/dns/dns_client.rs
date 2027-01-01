@@ -639,13 +639,35 @@ impl DnsClient {
     /// The DoH arm already has a per-request timeout in its stream; this outer
     /// one also covers the UDP/TCP/DoT arms and any future sender that forgets.
     async fn send_once(&self, req: DnsRequest, client: DNSClient) -> anyhow::Result<Message> {
+        // Plain UDP loses queries now and then. Hickory sends three packets in
+        // the first ~670 ms, then waits until 5 s; race a second batch (with a
+        // 1250 ms retry interval) at 1.5 s inside the same 4 s bound so a lost
+        // query is answered in ~1.5 s instead of waiting for the outer retry.
+        let retry_udp = self.net == DNSNetMode::Udp
+            && req.metadata.op_code == hickory_proto::op::OpCode::Query;
+        let mut retry = req.clone();
         let response: op::DnsResponse =
-            timeout(DNS_REQUEST_TIMEOUT, client.send(req).first_answer())
-                .await
-                .map_err(|_| {
-                    anyhow!("dns request timed out after {:?}", DNS_REQUEST_TIMEOUT)
-                })?
-                .map_err(|x| Error::DNSError(x.to_string()))?;
+            timeout(DNS_REQUEST_TIMEOUT, async {
+                if retry_udp {
+                    tokio::select! {
+                        biased;
+                        result = client.send(req).first_answer() => result,
+                        Ok(response) = async {
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                            retry.options_mut().retry_interval =
+                                Duration::from_millis(1250);
+                            client.send(retry).first_answer().await
+                        } => Ok(response),
+                    }
+                } else {
+                    client.send(req).first_answer().await
+                }
+            })
+            .await
+            .map_err(|_| {
+                anyhow!("dns request timed out after {:?}", DNS_REQUEST_TIMEOUT)
+            })?
+            .map_err(|x| Error::DNSError(x.to_string()))?;
         Ok(response.into_message())
     }
 }
