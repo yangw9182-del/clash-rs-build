@@ -96,9 +96,35 @@ pub struct TrackerInfo {
     /// connection was installed.
     #[serde(skip)]
     pub(crate) quality_proxies: Vec<(ProxyName, crate::proxy::OutboundType)>,
+    /// When the dial started, for the first-response offset.
+    #[serde(skip)]
+    pub(crate) quality_started: Option<std::time::Instant>,
+    /// Set once the first response for this connection is accounted.
+    #[serde(skip)]
+    pub(crate) first_response_recorded: std::sync::atomic::AtomicBool,
 }
 
 impl TrackerInfo {
+    /// Counts the first response of this connection against its proxies.
+    pub(crate) fn response_received(&self, mgr: &Manager) {
+        let Some(started) = self.quality_started else {
+            return;
+        };
+        if self.first_response_recorded.load(Ordering::Relaxed)
+            || self
+                .first_response_recorded
+                .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        mgr.proxy_quality().record_first_response(
+            self.session_holder.quality_run,
+            &self.quality_proxies,
+            self.uuid,
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+
     pub fn account_download(&self, mgr: &Manager, n: usize) {
         if n == 0 {
             return;
@@ -409,7 +435,7 @@ impl Manager {
             info.session_holder.quality_run,
             &info.quality_proxies,
             info.uuid,
-            None,
+            info.session_holder.quality_connect_ms,
             true,
         );
         let mut connections = self.connections.lock().await;
@@ -1015,5 +1041,39 @@ mod tests {
             u.download, 280,
             "download should be sum of both connections"
         );
+    }
+
+    #[tokio::test]
+    async fn quality_counts_connect_and_first_response_timings() {
+        let mgr = Manager::new();
+        let proxy = ProxyName::from("p");
+        let mut sess = Session::default();
+        sess.begin_quality(mgr.proxy_quality().run());
+        sess.quality_connect_ms = Some(12.5);
+        let info = Arc::new(TrackerInfo {
+            uuid: uuid::Uuid::new_v4(),
+            session_holder: Session {
+                quality_run: sess.quality_run,
+                quality_connect_ms: Some(12.5),
+                ..Default::default()
+            },
+            quality_proxies: vec![(
+                proxy.clone(),
+                crate::proxy::OutboundType::Shadowsocks,
+            )],
+            quality_started: sess.quality_started,
+            ..Default::default()
+        });
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        mgr.track(Tracked::new(info.uuid, info.clone()), tx).await;
+        info.response_received(&mgr);
+        info.response_received(&mgr);
+        let h = mgr.proxy_quality_history(&proxy).await.expect("history");
+        assert_eq!(h.proxy.sample_count, 1);
+        assert_eq!(h.proxy.connect_samples, 1);
+        assert_eq!(h.proxy.connect_duration_ms_average, Some(12.5));
+        assert_eq!(h.proxy.first_response_samples, 1);
+        assert!(h.proxy.first_response_ms_average.is_some());
+        assert!(h.samples[0].first_response_ms.is_some());
     }
 }

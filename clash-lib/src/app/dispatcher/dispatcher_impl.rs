@@ -99,13 +99,15 @@ impl Dispatcher {
         .ok_or_else(|| {
             std::io::Error::other("no outbound for internal connection")
         })?;
-        sess.quality_run = self.manager.proxy_quality().run();
+        sess.begin_quality(self.manager.proxy_quality().run());
         sess.record_proxy_attempt(handler.as_ref());
+        let connect_started = std::time::Instant::now();
         let result = handler
             .connect_stream(&sess, self.resolver.clone())
             .await;
-        if let Err(err) = &result {
-            self.manager.record_failed_connection(&sess, err);
+        match &result {
+            Ok(_) => sess.finish_quality_connect(connect_started),
+            Err(err) => self.manager.record_failed_connection(&sess, err),
         }
         result
     }
@@ -145,14 +147,16 @@ impl Dispatcher {
             return;
         };
 
-        sess.quality_run = self.manager.proxy_quality().run();
+        sess.begin_quality(self.manager.proxy_quality().run());
         sess.record_proxy_attempt(handler.as_ref());
+        let connect_started = std::time::Instant::now();
         match handler
             .connect_stream(&sess, self.resolver.clone())
             .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
             .await
         {
             Ok(mut rhs) => {
+                sess.finish_quality_connect(connect_started);
                 debug!("remote connection established {}", sess);
                 rhs.install_tracking(
                     self.manager.clone(),
@@ -381,13 +385,17 @@ impl Dispatcher {
                 {
                     None => {
                         debug!("building {} outbound datagram connecting", sess);
-                        sess.quality_run = manager.proxy_quality().run();
+                        sess.begin_quality(manager.proxy_quality().run());
                         sess.record_proxy_attempt(handler.as_ref());
+                        let connect_started = std::time::Instant::now();
                         let mut outbound_datagram = match handler
                             .connect_datagram(&sess, resolver.clone())
                             .await
                         {
-                            Ok(v) => v,
+                            Ok(v) => {
+                                sess.finish_quality_connect(connect_started);
+                                v
+                            }
                             Err(err) => {
                                 manager.record_failed_connection(&sess, &err);
                                 error!("failed to connect outbound: {}", err);

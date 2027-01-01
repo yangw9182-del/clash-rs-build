@@ -556,9 +556,31 @@ pub struct Session {
     /// The quality statistics run current when the dial started.
     #[serde(skip)]
     pub(crate) quality_run: u64,
+    /// When the dial started, for the first-response offset.
+    #[serde(skip)]
+    pub(crate) quality_started: Option<std::time::Instant>,
+    /// How long the outbound connect took, once it succeeded.
+    #[serde(skip)]
+    pub(crate) quality_connect_ms: Option<f64>,
 }
 
 impl Session {
+    /// Starts quality accounting for a dial.
+    pub(crate) fn begin_quality(&mut self, run: u64) {
+        self.quality_run = run;
+        self.quality_started = Some(std::time::Instant::now());
+        self.quality_connect_ms = None;
+    }
+
+    /// Stores the outbound connect duration of a successful dial.
+    pub(crate) fn finish_quality_connect(
+        &mut self,
+        started: std::time::Instant,
+    ) {
+        self.quality_connect_ms =
+            Some(started.elapsed().as_secs_f64() * 1000.0);
+    }
+
     pub(crate) fn record_proxy_attempt(
         &self,
         proxy: &dyn crate::proxy::OutboundHandler,
@@ -633,6 +655,8 @@ impl Default for Session {
             inbound_user: None,
             attempted_proxies: Default::default(),
             quality_run: 0,
+            quality_started: None,
+            quality_connect_ms: None,
         }
     }
 }
@@ -684,6 +708,8 @@ impl Clone for Session {
             inbound_user: self.inbound_user.clone(),
             attempted_proxies: self.attempted_proxies.clone(),
             quality_run: self.quality_run,
+            quality_started: self.quality_started,
+            quality_connect_ms: self.quality_connect_ms,
         }
     }
 }

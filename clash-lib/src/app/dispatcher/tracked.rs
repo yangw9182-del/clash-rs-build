@@ -19,6 +19,11 @@ use super::statistics_manager::{Manager, ProxyChain, TrackerInfo};
 pub struct Tracked(uuid::Uuid, Arc<TrackerInfo>);
 
 impl Tracked {
+    #[cfg(test)]
+    pub(crate) fn new(id: uuid::Uuid, info: Arc<TrackerInfo>) -> Self {
+        Self(id, info)
+    }
+
     pub fn id(&self) -> uuid::Uuid {
         self.0
     }
@@ -105,6 +110,7 @@ impl Instrumentation {
         let uuid = uuid::Uuid::new_v4();
         let chain = self.chain.clone();
         let quality_proxies = sess.attempted_proxies();
+        let quality_started = sess.quality_started;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let tracker = Arc::new(TrackerInfo {
             uuid,
@@ -117,6 +123,7 @@ impl Instrumentation {
             rule_payload: rule.map(|x| x.payload()).unwrap_or_default(),
             proxy_chain_holder: chain,
             quality_proxies,
+            quality_started,
             ..Default::default()
         });
         manager.track(Tracked(uuid, tracker.clone()), tx).await;
@@ -295,6 +302,9 @@ where
             && let Some(t) = &self.inst.tracking
         {
             let download = buf.filled().len() - before;
+            if download > 0 {
+                t.tracker.response_received(&t.manager);
+            }
             t.tracker.account_download(&t.manager, download);
         }
         v
@@ -386,6 +396,9 @@ pub struct DirCopy {
 impl TrackCopy for DirCopy {
     fn track(&self, n: usize) {
         if self.download {
+            if n > 0 {
+                self.tracker.response_received(&self.manager);
+            }
             self.tracker.account_download(&self.manager, n);
         } else {
             self.tracker.account_upload(&self.manager, n);
@@ -496,6 +509,7 @@ where
         if let Poll::Ready(Some(ref pkt)) = r
             && let Some(t) = &self.inst.tracking
         {
+            t.tracker.response_received(&t.manager);
             t.tracker.account_download(&t.manager, pkt.data.len());
         }
         r
