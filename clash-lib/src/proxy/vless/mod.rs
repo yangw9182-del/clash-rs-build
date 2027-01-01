@@ -135,6 +135,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let dialer = self.connector.read().await;
 
         if let Some(dialer) = dialer.as_ref() {
@@ -157,6 +158,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         let dialer = self.connector.read().await;
 
         if let Some(dialer) = dialer.as_ref() {
@@ -184,6 +186,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let stream = connector
             .connect_stream(
                 resolver,
@@ -206,6 +209,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         let stream = connector
             .connect_stream(
                 resolver,

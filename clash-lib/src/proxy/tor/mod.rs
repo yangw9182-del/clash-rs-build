@@ -152,6 +152,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let s = self
             .client
             .connect_with_prefs(
@@ -174,9 +175,10 @@ impl OutboundHandler for Handler {
 
     async fn connect_datagram(
         &self,
-        _sess: &Session,
+        sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         Err(new_io_error("Tor outbound handler does not support UDP"))
     }
 

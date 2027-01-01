@@ -246,6 +246,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let inner = self
             .initialize_inner(resolver.clone(), sess)
             .await
@@ -293,6 +294,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         let inner = self
             .initialize_inner(resolver, sess)
             .await

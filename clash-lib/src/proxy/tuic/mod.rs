@@ -130,6 +130,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         self.do_connect_stream(sess, resolver).await.map_err(|e| {
             tracing::error!("{:?}", e);
             std::io::Error::other(e.to_string())
@@ -141,6 +142,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         self.do_connect_datagram(sess, resolver).await.map_err(|e| {
             tracing::error!("{:?}", e);
             std::io::Error::other(e.to_string())
@@ -478,6 +480,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            ..Default::default()
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?;
@@ -529,6 +532,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            ..Default::default()
         };
 
         // First connection: full handshake, which also caches a ticket.
@@ -627,6 +631,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            ..Default::default()
         };
 
         let result = handler.connect_stream(&session, resolver).await;
@@ -692,6 +697,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            ..Default::default()
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?;
@@ -748,6 +754,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            ..Default::default()
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?;
@@ -827,6 +834,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            ..Default::default()
         };
 
         let mut datagram = handler
@@ -886,6 +894,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            ..Default::default()
         };
 
         let mut datagram = handler

@@ -370,6 +370,7 @@ async fn match_rule_provider(
         country: None,
         traffic_stats: None,
         inbound_user: None,
+        ..Default::default()
     };
 
     axum::response::Json(MatchResponse {

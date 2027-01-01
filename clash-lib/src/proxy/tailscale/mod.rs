@@ -285,6 +285,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let device = self.get_device().await?;
         let remote_ip = match &sess.destination {
             SocksAddr::Ip(addr) => addr.ip(),
@@ -318,6 +319,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         let device = self.get_device().await?;
         let local_ip: IpAddr = match &sess.destination {
             // Strict: IP literal family must match — fail fast rather than

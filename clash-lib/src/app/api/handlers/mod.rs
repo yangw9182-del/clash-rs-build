@@ -9,6 +9,7 @@ pub mod log;
 pub mod memory;
 pub mod provider;
 pub mod proxy;
+pub mod proxy_quality;
 pub mod restart;
 pub mod rule;
 pub mod traffic;

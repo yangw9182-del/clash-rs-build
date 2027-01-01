@@ -170,6 +170,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let dialer = self.connector.read().await;
 
         self.connect_stream_with_connector(
@@ -189,6 +190,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let stream = connector
             .connect_stream(
                 resolver,
@@ -257,9 +259,10 @@ impl OutboundHandler for Handler {
     /// connect to remote target via UDP
     async fn connect_datagram(
         &self,
-        _sess: &Session,
+        sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         Err(new_io_error("ssh udp is not implemented yet"))
     }
 

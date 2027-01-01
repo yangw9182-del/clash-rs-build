@@ -38,17 +38,30 @@ struct ResponseCacheState {
     entries: hickory_resolver::ResponseCache,
     capacity: u64,
     generation: u64,
+    /// Minimum TTL for cached positive answers, kept so a rebuilt cache
+    /// (clear_cache) uses the same bound.
+    min_ttl: Option<Duration>,
+}
+
+fn cache_ttl_config(
+    min_ttl: Option<Duration>,
+) -> hickory_resolver::TtlConfig {
+    let mut opts = hickory_resolver::config::ResolverOpts::default();
+    // hickory's clamp panics when the minimum exceeds its maximum (MAX_TTL).
+    opts.positive_min_ttl = min_ttl.map(|ttl| ttl.min(Duration::from_secs(86400)));
+    hickory_resolver::TtlConfig::from_opts(&opts)
 }
 
 impl ResponseCacheState {
-    fn new(capacity: u64) -> Self {
+    fn new(capacity: u64, min_ttl: Option<Duration>) -> Self {
         Self {
             entries: hickory_resolver::ResponseCache::new(
                 capacity,
-                Default::default(),
+                cache_ttl_config(min_ttl),
             ),
             capacity,
             generation: 0,
+            min_ttl,
         }
     }
 }
@@ -300,7 +313,10 @@ impl EnhancedResolver {
             } else {
                 None
             },
-            lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(1024))),
+            lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(
+                1024,
+                cfg.min_cache_ttl.filter(|ttl| *ttl > 0).map(Duration::from_secs),
+            ))),
             policy: if !cfg.nameserver_policy.is_empty() {
                 let mut p = trie::StringTrie::new();
                 for (domain, servers) in &cfg.nameserver_policy {
@@ -819,7 +835,7 @@ impl ClashResolver for EnhancedResolver {
         {
             guard.entries = hickory_resolver::ResponseCache::new(
                 guard.capacity,
-                Default::default(),
+                cache_ttl_config(guard.min_ttl),
             );
             guard.generation = guard.generation.wrapping_add(1);
             trace!("lru_cache cleared due to memory pressure");
@@ -947,7 +963,7 @@ mod tests {
         let mut resolver = EnhancedResolver::new_default().await;
         resolver.main.clear(); // ensure cache miss would fail deterministically
         resolver.lru_cache =
-            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16, None)));
 
         let mut request = op::Message::query();
         let mut query = op::Query::new();
@@ -1031,7 +1047,7 @@ mod tests {
         let upstream = Arc::new(Upstream::default());
         resolver.main = vec![upstream.clone()];
         resolver.lru_cache =
-            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16, None)));
 
         let lookup = || resolver.resolve_v4("cache.test.", false);
         let mut old_query = std::pin::pin!(lookup());
@@ -1632,5 +1648,87 @@ mod tests {
 
         let matched = resolver.match_policy(&req);
         assert!(matched.is_some(), "should match policy nameserver");
+    }
+
+    #[test]
+    fn test_response_cache_min_ttl_clamps_positive_answers() {
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{RData, Record, RecordType};
+        use std::time::Duration;
+
+        let query = Query::query(
+            rr::Name::from_ascii("min-ttl.example.com").unwrap(),
+            RecordType::A,
+        );
+        let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
+        message.add_query(query.clone());
+        message.add_answer(Record::from_rdata(
+            rr::Name::from_ascii("min-ttl.example.com").unwrap(),
+            60,
+            RData::A(rr::rdata::A::from(Ipv4Addr::new(192, 0, 2, 1))),
+        ));
+
+        let now = Instant::now();
+        let cache = super::ResponseCacheState::new(16, Some(Duration::from_secs(3600)));
+        cache.entries.insert(query.clone(), Ok(message.clone()), now);
+        let ttl = cache
+            .entries
+            .get(&query, now)
+            .expect("cached")
+            .unwrap()
+            .answers[0]
+            .ttl;
+        assert!(
+            ttl >= 3600,
+            "positive min ttl should clamp record ttl, got {ttl}"
+        );
+
+        // A zero min-cache-ttl is filtered out before reaching the cache.
+        let plain = super::ResponseCacheState::new(16, None);
+        plain.entries.insert(query.clone(), Ok(message), now);
+        let ttl = plain
+            .entries
+            .get(&query, now)
+            .unwrap()
+            .unwrap()
+            .answers[0]
+            .ttl;
+        assert!(
+            ttl <= 60,
+            "without min ttl record ttl should not be raised, got {ttl}"
+        );
+    }
+
+    #[test]
+    fn test_rebuilt_cache_keeps_min_ttl() {
+        use hickory_proto::op::{Message, Query};
+        use hickory_proto::rr::{RData, Record, RecordType};
+        use std::time::Duration;
+
+        let query = Query::query(
+            rr::Name::from_ascii("min-ttl-clear.example.com").unwrap(),
+            RecordType::A,
+        );
+        let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
+        message.add_query(query.clone());
+        message.add_answer(Record::from_rdata(
+            rr::Name::from_ascii("min-ttl-clear.example.com").unwrap(),
+            30,
+            RData::A(rr::rdata::A::from(Ipv4Addr::new(192, 0, 2, 2))),
+        ));
+        let now = Instant::now();
+        let state = super::ResponseCacheState::new(16, Some(Duration::from_secs(1200)));
+        assert_eq!(state.min_ttl, Some(Duration::from_secs(1200)));
+        // clear_cache rebuilds with cache_ttl_config(guard.min_ttl).
+        let rebuilt = super::ResponseCacheState::new(16, state.min_ttl);
+        rebuilt.entries.insert(query.clone(), Ok(message), now);
+        let ttl = rebuilt
+            .entries
+            .get(&query, now)
+            .unwrap()
+            .unwrap()
+            .answers[0]
+            .ttl;
+        assert!(ttl >= 1200, "rebuilt cache must keep min ttl, got {ttl}");
     }
 }

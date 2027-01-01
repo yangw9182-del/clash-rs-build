@@ -732,6 +732,10 @@ pub struct DNS {
     /// instead of going DIRECT. `default-nameserver` and
     /// `proxy-server-nameserver` are not affected.
     pub respect_rules: bool,
+    /// Minimum time, in seconds, that a positive DNS answer is cached,
+    /// regardless of the TTL the upstream sent. Absent or 0 leaves the
+    /// upstream TTL unchanged.
+    pub min_cache_ttl: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]

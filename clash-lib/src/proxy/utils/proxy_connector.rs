@@ -184,6 +184,7 @@ impl RemoteConnector for ProxyConnector {
             address,
             port
         );
+        sess.record_proxy_attempt(self.proxy.as_ref());
 
         let s = self
             .proxy
@@ -211,6 +212,7 @@ impl RemoteConnector for ProxyConnector {
             so_mark,
             ..Default::default()
         };
+        sess.record_proxy_attempt(self.proxy.as_ref());
         let s = self
             .proxy
             .connect_datagram_with_connector(

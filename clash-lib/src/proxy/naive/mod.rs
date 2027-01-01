@@ -366,6 +366,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let deadline = tokio::time::sleep(self.opts.request_timeout).deadline();
         let timed_out =
             |_| io::Error::new(io::ErrorKind::TimedOut, "Naive CONNECT timed out");
@@ -395,6 +396,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         if !self.opts.udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

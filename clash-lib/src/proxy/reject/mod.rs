@@ -53,6 +53,7 @@ impl OutboundHandler for Handler {
         #[allow(unused_variables)] sess: &Session,
         #[allow(unused_variables)] _resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         Err(io::Error::other("REJECT"))
     }
 
@@ -61,6 +62,7 @@ impl OutboundHandler for Handler {
         #[allow(unused_variables)] sess: &Session,
         #[allow(unused_variables)] _resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         Err(io::Error::other("REJECT"))
     }
 

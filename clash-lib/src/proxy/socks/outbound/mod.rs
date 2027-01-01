@@ -165,6 +165,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let dialer = self.connector.read().await;
 
         if let Some(dialer) = dialer.as_ref() {
@@ -189,6 +190,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         let dialer = self.connector.read().await;
 
         if let Some(dialer) = dialer.as_ref() {
@@ -216,6 +218,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let s = connector
             .connect_stream(
                 resolver,
@@ -239,6 +242,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         let s = connector
             .connect_stream(
                 resolver.clone(),

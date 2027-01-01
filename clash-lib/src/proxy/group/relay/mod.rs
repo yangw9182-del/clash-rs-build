@@ -90,6 +90,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let proxies: Vec<AnyOutboundHandler> =
             stream::iter(self.get_proxies(true).await).collect().await;
 
@@ -135,6 +136,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         let proxies: Vec<AnyOutboundHandler> =
             stream::iter(self.get_proxies(true).await).collect().await;
 

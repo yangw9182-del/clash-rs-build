@@ -99,7 +99,15 @@ impl Dispatcher {
         .ok_or_else(|| {
             std::io::Error::other("no outbound for internal connection")
         })?;
-        handler.connect_stream(&sess, self.resolver.clone()).await
+        sess.quality_run = self.manager.proxy_quality().run();
+        sess.record_proxy_attempt(handler.as_ref());
+        let result = handler
+            .connect_stream(&sess, self.resolver.clone())
+            .await;
+        if let Err(err) = &result {
+            self.manager.record_failed_connection(&sess, err);
+        }
+        result
     }
 
     #[instrument(skip(self, sess, lhs))]
@@ -137,6 +145,8 @@ impl Dispatcher {
             return;
         };
 
+        sess.quality_run = self.manager.proxy_quality().run();
+        sess.record_proxy_attempt(handler.as_ref());
         match handler
             .connect_stream(&sess, self.resolver.clone())
             .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
@@ -228,6 +238,7 @@ impl Dispatcher {
                 }
             }
             Err(err) => {
+                self.manager.record_failed_connection(&sess, &err);
                 warn!(
                     "failed to establish remote connection {}, error: {}",
                     sess, err
@@ -370,12 +381,15 @@ impl Dispatcher {
                 {
                     None => {
                         debug!("building {} outbound datagram connecting", sess);
+                        sess.quality_run = manager.proxy_quality().run();
+                        sess.record_proxy_attempt(handler.as_ref());
                         let mut outbound_datagram = match handler
                             .connect_datagram(&sess, resolver.clone())
                             .await
                         {
                             Ok(v) => v,
                             Err(err) => {
+                                manager.record_failed_connection(&sess, &err);
                                 error!("failed to connect outbound: {}", err);
                                 continue;
                             }

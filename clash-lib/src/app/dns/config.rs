@@ -70,6 +70,7 @@ pub struct Config {
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     pub fw_mark: Option<SocketMark>,
     pub respect_rules: bool,
+    pub min_cache_ttl: Option<u64>,
 }
 
 impl Config {
@@ -474,6 +475,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
             nameserver_policy,
             edns_client_subnet,
             respect_rules: dc.respect_rules,
+            min_cache_ttl: dc.min_cache_ttl,
         })
     }
 }

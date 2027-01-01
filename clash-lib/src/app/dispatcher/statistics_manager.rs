@@ -10,9 +10,17 @@ use serde::Serialize;
 use tokio::sync::{Mutex, RwLock, oneshot::Sender};
 use tracing::warn;
 
-use crate::{app::dns::ThreadSafeDNSResolver, session::Session};
+use crate::{
+    app::dns::ThreadSafeDNSResolver,
+    session::{ProxyName, Session},
+};
 
-use super::tracked::Tracked;
+use super::{
+    proxy_quality::{
+        LiveTraffic, ProxyQualityHistory, ProxyQualityReport, ProxyQualityStats,
+    },
+    tracked::Tracked,
+};
 
 /// Memory limit mode for the manager.
 /// When memory exceeds the limit, connections are closed to reduce memory
@@ -83,6 +91,11 @@ pub struct TrackerInfo {
     pub user_upload: AtomicU64,
     #[serde(skip)]
     pub user_download: AtomicU64,
+
+    /// Proxy handlers this connection went through, recorded when the
+    /// connection was installed.
+    #[serde(skip)]
+    pub(crate) quality_proxies: Vec<(ProxyName, crate::proxy::OutboundType)>,
 }
 
 impl TrackerInfo {
@@ -188,18 +201,36 @@ impl ClosedFlowInfo {
     }
 }
 
+/// Aligns hot atomic counters to separate 64-byte cache lines to avoid
+/// cross-core MESI false sharing between upload and download workers.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+struct TrafficCounters {
+    temp: AtomicU64,
+    total: AtomicU64,
+}
+
+impl TrafficCounters {
+    fn new() -> Self {
+        Self {
+            temp: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+        }
+    }
+}
+
 pub struct Manager {
+    proxy_quality: Arc<ProxyQualityStats>,
     connections: Arc<Mutex<ConnectionMap>>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
     /// to avoid retaining `Session` and `ProxyChain` after close.
     closed_flows: Arc<Mutex<VecDeque<ClosedFlowInfo>>>,
-    upload_temp: AtomicU64,
-    download_temp: AtomicU64,
+    upload: CachePadded<TrafficCounters>,
+    download: CachePadded<TrafficCounters>,
     upload_blip: AtomicU64,
     download_blip: AtomicU64,
-    upload_total: AtomicU64,
-    download_total: AtomicU64,
     /// Bytes accumulated from **closed** connections, keyed by inbound_user.
     /// Drained (and reset) by [`Manager::drain_user_stats`].
     user_period_stats: Arc<Mutex<HashMap<String, UserTraffic>>>,
@@ -301,15 +332,16 @@ impl Manager {
             Err(_) => DEFAULT_HARD_RATIO_X100,
         };
 
+        let proxy_quality = Arc::new(ProxyQualityStats::default());
+        proxy_quality.start_run(&uuid::Uuid::new_v4().to_string());
         let v = Arc::new(Self {
+            proxy_quality,
             connections: Arc::new(Mutex::new(HashMap::new())),
             closed_flows: Arc::new(Mutex::new(VecDeque::new())),
-            upload_temp: AtomicU64::new(0),
-            download_temp: AtomicU64::new(0),
+            upload: CachePadded(TrafficCounters::new()),
+            download: CachePadded(TrafficCounters::new()),
             upload_blip: AtomicU64::new(0),
             download_blip: AtomicU64::new(0),
-            upload_total: AtomicU64::new(0),
-            download_total: AtomicU64::new(0),
             user_period_stats: Arc::new(Mutex::new(HashMap::new())),
             mem_limit_bytes: AtomicU64::new(limit_bytes),
             mem_limit_mode: Mutex::new(mode),
@@ -372,8 +404,81 @@ impl Manager {
             }
         }
 
+        let info = item.tracker_info();
+        self.proxy_quality.record(
+            info.session_holder.quality_run,
+            &info.quality_proxies,
+            info.uuid,
+            None,
+            true,
+        );
         let mut connections = self.connections.lock().await;
         connections.insert(item.id(), (item, Some(close_notify)));
+    }
+
+    pub(crate) fn proxy_quality(&self) -> &ProxyQualityStats {
+        &self.proxy_quality
+    }
+
+    /// Proxy quality with the traffic of open connections added.
+    pub(crate) async fn proxy_quality_report(&self) -> ProxyQualityReport {
+        // Held while reading the totals, so a closing connection is counted
+        // once: either open here or already folded in by `untrack`.
+        let connections = self.connections.lock().await;
+        self.proxy_quality
+            .report(|run| Self::open_traffic(&connections, run, None))
+    }
+
+    pub(crate) async fn proxy_quality_history(
+        &self,
+        proxy: &ProxyName,
+    ) -> Option<ProxyQualityHistory> {
+        let connections = self.connections.lock().await;
+        self.proxy_quality.history(proxy, |run| {
+            Self::open_traffic(&connections, run, Some(proxy))
+        })
+    }
+
+    /// Traffic of open connections in `run`, for `only` if given.
+    fn open_traffic(
+        connections: &ConnectionMap,
+        run: u64,
+        only: Option<&ProxyName>,
+    ) -> LiveTraffic {
+        let mut live = LiveTraffic::new();
+        for (tracked, _) in connections.values() {
+            let info = tracked.tracker_info();
+            if info.session_holder.quality_run != run {
+                continue;
+            }
+            let upload = info.upload_total.load(Ordering::Acquire);
+            let download = info.download_total.load(Ordering::Acquire);
+            for (proxy, _) in &info.quality_proxies {
+                if only.is_some_and(|only| only != proxy) {
+                    continue;
+                }
+                let entry = live.entry(proxy.clone()).or_default();
+                entry.upload += upload;
+                entry.download += download;
+                entry.connections += 1;
+            }
+        }
+        live
+    }
+
+    /// Also counts a failure against every proxy the session tried.
+    pub fn record_failed_connection(
+        &self,
+        session: &Session,
+        _error: &(dyn std::error::Error + 'static),
+    ) {
+        self.proxy_quality.record(
+            session.quality_run,
+            &session.attempted_proxies(),
+            uuid::Uuid::new_v4(),
+            None,
+            false,
+        );
     }
 
     /// Untrack a connection.
@@ -384,18 +489,31 @@ impl Manager {
         let connections = self.connections.clone();
         let user_period_stats = self.user_period_stats.clone();
         let closed_flows = self.closed_flows.clone();
+        let proxy_quality = self.proxy_quality.clone();
 
         tokio::spawn(async move {
             // Phase 1: hold connections lock only to remove the entry.
             // We must NOT acquire user_period_stats or closed_flows while
             // holding connections, because drain_user_stats acquires
             // user_period_stats -> connections (reverse order = AB-BA
-            // deadlock).
+            // deadlock). Folding the bytes into quality totals while still
+            // holding connections keeps open+closed accounting atomic with
+            // respect to a concurrent report (same connections -> state lock
+            // order as report).
             let info = {
                 let mut connections = connections.lock().await;
-                connections
+                let removed = connections
                     .remove(&id)
-                    .map(|(tracked, _)| tracked.tracker_info())
+                    .map(|(tracked, _)| tracked.tracker_info());
+                if let Some(ref info) = removed {
+                    proxy_quality.record_closed(
+                        info.session_holder.quality_run,
+                        &info.quality_proxies,
+                        info.upload_total.load(Ordering::Acquire),
+                        info.download_total.load(Ordering::Acquire),
+                    );
+                }
+                removed
             };
             // --- connections lock released ---
 
@@ -505,16 +623,24 @@ impl Manager {
     }
 
     pub fn push_uploaded(&self, n: usize) {
-        self.upload_temp
+        self.upload
+            .0
+            .temp
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.upload_total
+        self.upload
+            .0
+            .total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn push_downloaded(&self, n: usize) {
-        self.download_temp
+        self.download
+            .0
+            .temp
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.download_total
+        self.download
+            .0
+            .total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -549,10 +675,14 @@ impl Manager {
 
         Snapshot {
             download_total: self
-                .download_total
+                .download
+                .0
+                .total
                 .load(std::sync::atomic::Ordering::Relaxed),
             upload_total: self
-                .upload_total
+                .upload
+                .0
+                .total
                 .load(std::sync::atomic::Ordering::Relaxed),
             connections,
             memory: self.memory_usage(),
@@ -561,12 +691,12 @@ impl Manager {
 
     #[allow(dead_code)]
     pub fn reset_statistic(&self) {
-        self.upload_temp.store(0, Ordering::Relaxed);
+        self.upload.0.temp.store(0, Ordering::Relaxed);
         self.upload_blip.store(0, Ordering::Relaxed);
-        self.upload_total.store(0, Ordering::Relaxed);
-        self.download_temp.store(0, Ordering::Relaxed);
+        self.upload.0.total.store(0, Ordering::Relaxed);
+        self.download.0.temp.store(0, Ordering::Relaxed);
         self.download_blip.store(0, Ordering::Relaxed);
-        self.download_total.store(0, Ordering::Relaxed);
+        self.download.0.total.store(0, Ordering::Relaxed);
     }
 
     pub fn memory_usage(&self) -> usize {
@@ -602,14 +732,16 @@ impl Manager {
         let mut mem_check_counter: u32 = 0;
         while self.running.load(Ordering::Relaxed) {
             ticker.tick().await;
-            self.upload_blip
-                .store(self.upload_temp.load(Ordering::Relaxed), Ordering::Relaxed);
-            self.upload_temp.store(0, Ordering::Relaxed);
-            self.download_blip.store(
-                self.download_temp.load(Ordering::Relaxed),
+            self.upload_blip.store(
+                self.upload.0.temp.load(Ordering::Relaxed),
                 Ordering::Relaxed,
             );
-            self.download_temp.store(0, Ordering::Relaxed);
+            self.upload.0.temp.store(0, Ordering::Relaxed);
+            self.download_blip.store(
+                self.download.0.temp.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            self.download.0.temp.store(0, Ordering::Relaxed);
 
             // Memory pressure check every 5 seconds
             mem_check_counter += 1;

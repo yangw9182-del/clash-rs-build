@@ -17,7 +17,98 @@ mod splice;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 pub use splice::zero_copy_bidirectional;
 
-use crate::{app::dispatcher::BoxedInstrumentedStream, proxy::ProxyStream};
+use crate::{
+    app::dispatcher::BoxedInstrumentedStream,
+    proxy::{AnyStream, ProxyStream},
+};
+
+/// A readable half `r` prefixed with already-buffered bytes, joined with a
+/// writable half `w`. The prefix is copied so the original read buffer can be
+/// released; everything after the prefix is delegated unchanged, so the joined
+/// stream stays `Sync` whenever both halves are.
+pub struct PrefixedJoin<R, W> {
+    prefix: std::io::Cursor<Vec<u8>>,
+    reader: R,
+    writer: W,
+}
+
+impl<R, W> AsyncRead for PrefixedJoin<R, W>
+where
+    R: AsyncRead + Unpin,
+    W: Unpin,
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let data = this.prefix.get_ref();
+        let pos = this.prefix.position() as usize;
+        if pos < data.len() {
+            let n = (data.len() - pos).min(buf.remaining());
+            buf.put_slice(&data[pos..pos + n]);
+            this.prefix.set_position((pos + n) as u64);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.reader).poll_read(cx, buf)
+    }
+}
+
+impl<R, W> AsyncWrite for PrefixedJoin<R, W>
+where
+    R: Unpin,
+    W: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().writer).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().writer).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.writer.is_write_vectored()
+    }
+}
+
+impl<R, W> ProxyStream for PrefixedJoin<R, W>
+where
+    R: AsyncRead + Send + Sync + Unpin,
+    W: AsyncWrite + Send + Sync + Unpin,
+{
+}
+
+/// Joins two halves into one stream that first returns `prefix`, the bytes
+/// already read from `r`. They are copied to let go of the read buffer.
+pub fn join_prefixed<R, W>(prefix: &[u8], r: R, w: W) -> AnyStream
+where
+    R: AsyncRead + Send + Sync + Unpin + 'static,
+    W: AsyncWrite + Send + Sync + Unpin + 'static,
+{
+    Box::new(PrefixedJoin {
+        prefix: std::io::Cursor::new(prefix.to_vec()),
+        reader: r,
+        writer: w,
+    })
+}
 
 /// Number of bytes processed by a single `CopyBuffer::poll_copy` invocation
 /// before we cooperatively yield back to the tokio runtime.
@@ -663,5 +754,20 @@ mod tests {
         assert_eq!(a_to_b, data.len() as u64);
         assert_eq!(b_to_a, 0);
         assert_eq!(received, data);
+    }
+
+    #[tokio::test]
+    async fn test_join_prefixed_prepends_buffered_bytes() {
+        let (mut peer, server) = duplex(1024);
+        let (w, _keep_alive) = duplex(64);
+        let mut stream = join_prefixed(b"early-", server, w);
+        tokio::spawn(async move {
+            peer.write_all(b"data").await.unwrap();
+            peer.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(&got[..6], b"early-");
+        assert_eq!(&got[6..10], b"data");
     }
 }

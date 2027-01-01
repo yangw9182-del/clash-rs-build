@@ -186,7 +186,7 @@ impl<T, U> OutboundDatagram<U> for T where
 pub type AnyOutboundDatagram =
     Box<dyn OutboundDatagram<UdpPacket, Item = UdpPacket, Error = io::Error>>;
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum OutboundType {
     Shadowsocks,
     Vmess,
@@ -216,6 +216,20 @@ pub enum OutboundType {
 
     Direct,
     Reject,
+}
+
+impl OutboundType {
+    pub fn is_group(self) -> bool {
+        matches!(
+            self,
+            Self::UrlTest
+                | Self::Selector
+                | Self::Relay
+                | Self::LoadBalance
+                | Self::Smart
+                | Self::Fallback
+        )
+    }
 }
 
 impl Display for OutboundType {

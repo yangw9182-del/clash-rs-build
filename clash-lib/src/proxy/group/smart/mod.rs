@@ -681,6 +681,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         debug!("{} starting smart proxy selection", self.name());
         match self.adaptive_retry(sess, &resolver).await {
             Ok(stream) => {
@@ -706,6 +707,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         // For UDP we use the best proxy without retries for simplicity
         if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
@@ -729,6 +731,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
             proxy

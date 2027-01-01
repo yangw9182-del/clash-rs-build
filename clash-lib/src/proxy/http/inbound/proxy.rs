@@ -8,7 +8,12 @@ use bytes::Bytes;
 use futures::{TryFutureExt, future::BoxFuture};
 
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
-use hyper::{Method, Request, Response, Uri, body::Incoming, server::conn::http1};
+use hyper::{
+    Method, Request, Response, Uri,
+    body::Incoming,
+    server::conn::http1,
+    upgrade::Upgraded,
+};
 
 use hyper_util::{
     client::legacy::Client,
@@ -18,12 +23,30 @@ use tracing::{instrument, warn};
 
 use crate::{
     app::dispatcher::Dispatcher,
-    common::{auth::ThreadSafeAuthenticator, errors::map_io_error},
+    common::{
+        auth::ThreadSafeAuthenticator, errors::map_io_error, io::join_prefixed,
+    },
     proxy::{AnyStream, ProxyError},
     session::{Network, Session, SocksAddr, Type},
 };
 
 use super::{auth::authenticate_req, connector::Connector};
+
+/// Takes the client's stream back from hyper, which may have read ahead.
+/// Returns the raw stream directly when no bytes were prefetched so Linux
+/// `splice()` remains available and `BiLock` splitting is avoided.
+fn into_stream(upgraded: Upgraded) -> Result<AnyStream, Upgraded> {
+    let parts = match upgraded.downcast::<TokioIo<AnyStream>>() {
+        Ok(parts) => parts,
+        Err(upgraded) => return Err(upgraded),
+    };
+    let stream = parts.io.into_inner();
+    if parts.read_buf.is_empty() {
+        return Ok(stream);
+    }
+    let (r, w) = tokio::io::split(stream);
+    Ok(join_prefixed(&parts.read_buf, r, w))
+}
 
 pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
     let port = r.port_u16().unwrap_or(
@@ -68,6 +91,13 @@ async fn proxy(
                 tokio::task::spawn(async move {
                     match hyper::upgrade::on(req).await {
                         Ok(upgraded) => {
+                            let stream = match into_stream(upgraded) {
+                                Ok(stream) => stream,
+                                Err(_upgraded) => {
+                                    warn!("HTTP CONNECT on an unknown stream");
+                                    return;
+                                }
+                            };
                             let sess = Session {
                                 network: Network::Tcp,
                                 typ: Type::HttpConnect,
@@ -78,12 +108,7 @@ async fn proxy(
                                 ..Default::default()
                             };
 
-                            dispatcher
-                                .dispatch_stream(
-                                    sess,
-                                    Box::new(TokioIo::new(upgraded)),
-                                )
-                                .await
+                            dispatcher.dispatch_stream(sess, stream).await
                         }
                         Err(e) => warn!("HTTP handshake failure, {}", e),
                     }

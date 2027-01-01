@@ -104,6 +104,7 @@ impl Instrumentation {
     ) {
         let uuid = uuid::Uuid::new_v4();
         let chain = self.chain.clone();
+        let quality_proxies = sess.attempted_proxies();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let tracker = Arc::new(TrackerInfo {
             uuid,
@@ -115,6 +116,7 @@ impl Instrumentation {
                 .unwrap_or_default(),
             rule_payload: rule.map(|x| x.payload()).unwrap_or_default(),
             proxy_chain_holder: chain,
+            quality_proxies,
             ..Default::default()
         });
         manager.track(Tracked(uuid, tracker.clone()), tx).await;

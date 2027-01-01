@@ -254,6 +254,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         // Clone the dialer and release the read guard before awaiting so a
         // concurrent `register_connector` writer can never deadlock us.
         let dialer: Arc<dyn RemoteConnector> = self
@@ -271,6 +272,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         let dialer: Arc<dyn RemoteConnector> = self
             .connector
             .read()
@@ -291,6 +293,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedStream> {
+        sess.record_proxy_attempt(self);
         let name: Arc<str> = Arc::from(self.opts.name.as_str());
         let destination = sess.destination.clone();
         let password = self.opts.tls.password.clone();
@@ -331,6 +334,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedDatagram> {
+        sess.record_proxy_attempt(self);
         // The UDP association manager dials lazily in background tasks, so it
         // needs an owned connector. Prefer the connector chain handed to us by
         // the caller (e.g. relay/dialer-proxy chains); only fall back to the

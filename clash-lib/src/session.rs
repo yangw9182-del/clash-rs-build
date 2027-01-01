@@ -2,13 +2,14 @@ use crate::app::net::{OutboundInterface, SocketMark};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use erased_serde::Serialize as ESerialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fmt::{Debug, Display, Formatter},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
+    sync::{Arc, Mutex},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -460,6 +461,69 @@ impl Display for Network {
     }
 }
 
+pub(crate) type AttemptedProxies =
+    Arc<Mutex<Vec<(ProxyName, crate::proxy::OutboundType)>>>;
+
+/// Names a proxy or group. Two proxy providers can each have a proxy named
+/// "hk", so a name alone can't tell them apart. A plain string in the config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct ProxyName {
+    pub name: String,
+    /// `None` for the config's own proxies and groups.
+    pub provider: Option<String>,
+}
+
+impl ProxyName {
+    pub fn new(name: &str, provider: Option<&str>) -> Self {
+        Self {
+            name: name.to_owned(),
+            provider: provider.map(str::to_owned),
+        }
+    }
+}
+
+impl std::ops::Deref for ProxyName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Display for ProxyName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl From<ProxyName> for String {
+    fn from(proxy: ProxyName) -> Self {
+        proxy.name
+    }
+}
+
+impl PartialEq<&str> for ProxyName {
+    fn eq(&self, name: &&str) -> bool {
+        **self == **name
+    }
+}
+
+impl From<&str> for ProxyName {
+    fn from(name: &str) -> Self {
+        Self::new(name, None)
+    }
+}
+
+impl From<String> for ProxyName {
+    fn from(name: String) -> Self {
+        Self {
+            name,
+            provider: None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct Session {
     /// The network type, representing either TCP or UDP.
@@ -486,9 +550,38 @@ pub struct Session {
     /// Set by the Shadowsocks inbound before dispatch; used for per-user
     /// traffic attribution.
     pub inbound_user: Option<String>,
+    /// Proxy handlers actually entered while dialing this session.
+    #[serde(skip)]
+    pub(crate) attempted_proxies: AttemptedProxies,
+    /// The quality statistics run current when the dial started.
+    #[serde(skip)]
+    pub(crate) quality_run: u64,
 }
 
 impl Session {
+    pub(crate) fn record_proxy_attempt(
+        &self,
+        proxy: &dyn crate::proxy::OutboundHandler,
+    ) {
+        let attempt = (ProxyName::from(proxy.name()), proxy.proto());
+        let mut attempted = self
+            .attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !attempted.contains(&attempt) {
+            attempted.push(attempt);
+        }
+    }
+
+    pub(crate) fn attempted_proxies(
+        &self,
+    ) -> Vec<(ProxyName, crate::proxy::OutboundType)> {
+        self.attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send + Sync>> {
         let mut rv = HashMap::new();
         rv.insert("network".to_string(), Box::new(self.network) as _);
@@ -538,6 +631,8 @@ impl Default for Session {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            attempted_proxies: Default::default(),
+            quality_run: 0,
         }
     }
 }
@@ -587,6 +682,8 @@ impl Clone for Session {
             asn: self.asn.clone(),
             traffic_stats: self.traffic_stats.clone(),
             inbound_user: self.inbound_user.clone(),
+            attempted_proxies: self.attempted_proxies.clone(),
+            quality_run: self.quality_run,
         }
     }
 }
