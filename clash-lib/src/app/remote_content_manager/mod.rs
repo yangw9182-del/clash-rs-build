@@ -4,7 +4,6 @@ use crate::{
     common::{
         errors::{IntoIoResultExt as _, new_io_error},
         timed_future::TimedFuture,
-        tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
     },
     proxy::{AnyOutboundHandler, OutboundType},
@@ -1029,17 +1028,9 @@ impl ProxyManager {
                     sender
                 }
                 Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
-                    let mut tls_config = rustls::ClientConfig::builder()
-                        .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-                        .with_no_client_auth();
-
-                    if std::env::var("SSLKEYLOGFILE").is_ok() {
-                        debug!("Enabling TLS key logging");
-                        tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
-                    }
-
-                    let connector =
-                        tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+                    let connector = tokio_rustls::TlsConnector::from(
+                        crate::common::tls::shared_default_client_config(),
+                    );
 
                     let (stream, delay) = tokio::time::timeout(
                         timeout,

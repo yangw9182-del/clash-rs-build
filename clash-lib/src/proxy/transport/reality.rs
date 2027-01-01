@@ -82,6 +82,8 @@ impl Client {
 #[async_trait]
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
+        let stream: AnyStream =
+            Box::new(super::tls::LazyReadAhead::new(stream));
         self.connect_tls(stream)
             .await
             .map(|x| Box::new(x) as AnyStream)

@@ -1,6 +1,10 @@
 use async_trait::async_trait;
 use rand::{RngExt, distr::Distribution};
-use std::{io, ptr::copy_nonoverlapping, sync::Arc};
+use std::{
+    io,
+    ptr::copy_nonoverlapping,
+    sync::{Arc, OnceLock},
+};
 use stream::{ProxyTlsStream, VerifiedStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -12,7 +16,7 @@ mod utils;
 
 use super::Transport;
 use crate::{
-    common::{errors::map_io_error, tls::GLOBAL_ROOT_STORE},
+    common::errors::map_io_error,
     proxy::AnyStream,
 };
 use prelude::*;
@@ -114,12 +118,27 @@ impl Transport for Client {
     }
 }
 
-fn new_connector() -> TlsConnector {
-    let tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-        .with_no_client_auth();
+fn shadow_tls_client_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut config = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(
+                    crate::common::tls::global_pki_verifier(),
+                )
+                .with_no_client_auth();
+            // ShadowTLS v3 rewrites ClientHello's session ID after rustls
+            // computes TLS 1.3 PSK binders; disabling resumption keeps this
+            // config isolated from HTTPS tickets and prevents IncorrectBinder.
+            config.resumption = rustls::client::Resumption::disabled();
+            Arc::new(config)
+        })
+        .clone()
+}
 
-    TlsConnector::from(Arc::new(tls_config))
+fn new_connector() -> TlsConnector {
+    TlsConnector::from(shadow_tls_client_config())
 }
 
 /// Take a slice of tls message[5..] and returns signed session id.

@@ -21,7 +21,7 @@ use hickory_proto::{
         rdata::opt::{ClientSubnet, EdnsCode, EdnsOption},
     },
 };
-use rustls::{ClientConfig, pki_types::ServerName};
+use rustls::pki_types::ServerName;
 use tokio::{
     sync::RwLock,
     task::{Id as TaskId, JoinHandle},
@@ -35,7 +35,7 @@ use crate::{
         dns::{self, RuleDispatch},
         net::OutboundInterface,
     },
-    common::tls::{self, GLOBAL_ROOT_STORE},
+    common::tls,
     dns::{ThreadSafeDNSClient, dhcp::DhcpClient},
     proxy::OutboundHandler,
 };
@@ -731,10 +731,7 @@ async fn dns_stream_builder(
             Ok((x, tokio::spawn(y)))
         }
         DnsConfig::Tls(addr, host, iface, proxy, fw_mark) => {
-            let mut tls_config = ClientConfig::builder()
-                .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-                .with_no_client_auth();
-            tls_config.alpn_protocols = vec!["dot".into(), "h2".into()];
+            let tls_config = tls::shared_dot_client_config();
 
             let addr = *addr;
             let host = host.clone();
@@ -745,7 +742,7 @@ async fn dns_stream_builder(
             let (stream_future, sender) = tls_client_connect(
                 addr,
                 server_name,
-                Arc::new(tls_config),
+                tls_config,
                 DnsRuntimeProvider::new(
                     proxy.clone(),
                     dns_resolver,
@@ -766,23 +763,11 @@ async fn dns_stream_builder(
             Ok((x, tokio::spawn(y)))
         }
         DnsConfig::Https(addr, host, iface, proxy, fw_mark) => {
-            let mut tls_config = ClientConfig::builder()
-                .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-                .with_no_client_auth();
-            tls_config.alpn_protocols = vec!["h2".into()];
-
-            let host_ip = match host {
-                url::Host::Ipv4(ip) => Some(IpAddr::V4(*ip)),
-                url::Host::Ipv6(ip) => Some(IpAddr::V6(*ip)),
-                _ => None,
-            };
-            if host_ip == Some(addr.ip()) {
-                tls_config.dangerous().set_certificate_verifier(Arc::new(
-                    tls::NoHostnameTlsVerifier::new(),
-                ));
-            }
+            let verify_hostname =
+                !matches!(host, url::Host::Ipv4(_) | url::Host::Ipv6(_));
+            let tls_config = tls::shared_doh_client_config(verify_hostname);
             let mut builder = HttpsClientStream::builder(
-                Arc::new(tls_config),
+                tls_config,
                 DnsRuntimeProvider::new(
                     proxy.clone(),
                     dns_resolver,
