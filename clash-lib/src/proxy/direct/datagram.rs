@@ -14,6 +14,8 @@ use std::{
 use tokio::{io::ReadBuf, net::UdpSocket, task::JoinHandle};
 
 const UDP_DOMAIN_MAP_TTL: Duration = Duration::from_secs(60);
+/// Upper bound on cached domain -> server resolutions per datagram.
+const MAX_RESOLVED: usize = 256;
 
 /// Send-side state of [`OutboundDatagramImpl`].
 ///
@@ -53,6 +55,10 @@ pub struct OutboundDatagramImpl {
     // real upstream IP → dst_addr of the most recent outgoing packet to that
     // IP; used in poll_next to translate src_addr back to dst_addr.
     ip_to_logical: HashMap<SocketAddr, (SocksAddr, Instant)>,
+    /// Cached domain resolutions, so repeated UDP packets to a domain do not
+    /// spawn a DNS task per packet.
+    resolved: HashMap<SocksAddr, (SocketAddr, Instant)>,
+    last_sweep: Instant,
 }
 
 impl OutboundDatagramImpl {
@@ -63,7 +69,24 @@ impl OutboundDatagramImpl {
             send: SendState::Idle,
             recv_buf: vec![0u8; 65535],
             ip_to_logical: HashMap::new(),
+            resolved: HashMap::new(),
+            last_sweep: Instant::now(),
         }
+    }
+
+    fn cache_resolved(&mut self, name: SocksAddr, server: SocketAddr) {
+        let now = Instant::now();
+        if self.resolved.len() >= MAX_RESOLVED {
+            self.resolved
+                .retain(|_, (_, at)| now.duration_since(*at) < UDP_DOMAIN_MAP_TTL);
+            while self.resolved.len() >= MAX_RESOLVED {
+                let Some(key) = self.resolved.keys().next().cloned() else {
+                    break;
+                };
+                self.resolved.remove(&key);
+            }
+        }
+        self.resolved.insert(name, (server, now));
     }
 
     fn spawn_resolve(
@@ -122,10 +145,22 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
                 dst: *addr,
                 pkt: item,
             },
-            SocksAddr::Domain(domain, port) => SendState::Resolving {
-                task: pin.spawn_resolve(domain.clone(), *port)?,
-                pkt: item,
-            },
+            dst @ SocksAddr::Domain(domain, port) => {
+                let now = Instant::now();
+                if let Some((server, at)) = pin.resolved.get(dst)
+                    && now.duration_since(*at) < UDP_DOMAIN_MAP_TTL
+                {
+                    SendState::Sending {
+                        dst: *server,
+                        pkt: item,
+                    }
+                } else {
+                    SendState::Resolving {
+                        task: pin.spawn_resolve(domain.clone(), *port)?,
+                        pkt: item,
+                    }
+                }
+            }
         };
         Ok(())
     }
@@ -156,6 +191,9 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
                             ))));
                         }
                     };
+                    if let SocksAddr::Domain(..) = &pkt.dst_addr {
+                        this.cache_resolved(pkt.dst_addr.clone(), dst);
+                    }
                     this.send = SendState::Sending { pkt, dst };
                 }
                 SendState::Sending { pkt, dst } => {
@@ -197,9 +235,15 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
                     let n = res?;
 
                     let now = Instant::now();
-                    this.ip_to_logical.retain(|_, (_, ts)| {
-                        now.duration_since(*ts) < UDP_DOMAIN_MAP_TTL
-                    });
+                    if now.duration_since(this.last_sweep) >= UDP_DOMAIN_MAP_TTL {
+                        this.last_sweep = now;
+                        this.ip_to_logical.retain(|_, (_, ts)| {
+                            now.duration_since(*ts) < UDP_DOMAIN_MAP_TTL
+                        });
+                        this.resolved.retain(|_, (_, ts)| {
+                            now.duration_since(*ts) < UDP_DOMAIN_MAP_TTL
+                        });
+                    }
                     this.ip_to_logical.insert(dst, (pkt.dst_addr, now));
 
                     return if n == pkt.data.len() {
@@ -514,5 +558,37 @@ mod tests {
         assert_eq!(pkt.data, b"unsolicited");
         // src_addr is the raw IP because the sender is not in ip_to_logical.
         assert_eq!(pkt.src_addr, SocksAddr::Ip(third_party_addr));
+    }
+
+    #[tokio::test]
+    async fn test_domain_resolution_is_cached_for_repeated_sends() {
+        let echo_port = spawn_echo_server().await;
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve_v4()
+            .times(1)
+            .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagram = OutboundDatagramImpl::new(udp, Arc::new(resolver));
+        let dst = SocksAddr::Domain("cached.test".to_owned(), echo_port);
+        for i in 0..2 {
+            datagram
+                .send(UdpPacket {
+                    data: format!("packet-{i}").into_bytes(),
+                    dst_addr: dst.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let pkt = tokio::time::timeout(
+                Duration::from_secs(2),
+                datagram.next(),
+            )
+            .await
+            .expect("timed out")
+            .expect("stream ended");
+            assert_eq!(pkt.src_addr, dst);
+        }
+        assert_eq!(datagram.resolved.len(), 1);
     }
 }
