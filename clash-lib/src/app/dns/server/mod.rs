@@ -21,7 +21,7 @@ impl watfaq_dns::DnsMessageExchanger for DnsMessageExchanger {
         self.resolver.ipv6()
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all, level = "trace")]
     async fn exchange(
         &self,
         message: &Message,

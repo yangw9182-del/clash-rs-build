@@ -777,7 +777,7 @@ impl ClashResolver for EnhancedResolver {
         }
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all, level = "trace")]
     async fn cached_for(&self, ip: net::IpAddr) -> Option<String> {
         if let Some(lru) = &self.reverse_lookup_cache
             && let Some(cached) = lru.read().await.peek(&ip)
