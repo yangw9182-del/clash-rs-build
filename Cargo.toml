@@ -20,7 +20,9 @@ authors = ["https://github.com/Watfaq/clash-rs/graphs/contributors"]
 homepage = "https://github.com/watfaq/clash-rs"
 
 [profile.release]
-opt-level = "z"
+# [ra271e-speed2 2027-01-01] "z" -> 3: router binary is hot-path bound; size
+# win of "z" was ~1MB, speed win of 3 is the point (2x Cortex-A7).
+opt-level = 3
 codegen-units = 1
 lto = "fat"
 strip = "symbols"

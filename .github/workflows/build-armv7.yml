@@ -152,7 +152,9 @@ jobs:
         # gcc driver that rustc invokes find it in its own libgcc directory.
         env:
           CLASH_DASHBOARD_PREBUILT: "1"
-          RUSTFLAGS: "-C link-arg=-lgcc"
+          # [ra271e-speed2 2027-01-01] target-cpu=cortex-a7: router CPU is
+          # ARMv7 rev4 (VFPv4 + NEON d32); replaces generic armv7 baseline.
+          RUSTFLAGS: "-C link-arg=-lgcc -C target-cpu=cortex-a7"
         run: |
           cross build --locked --release \
             --target "$TARGET" \

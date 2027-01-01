@@ -217,7 +217,10 @@ impl DeframerVecBuffer {
         /// service.
         const MAX_HANDSHAKE_SIZE: u32 = 0xffff;
 
-        const READ_SIZE: usize = 4096;
+        // Read a whole maximum-size TLS record per syscall instead of 4 KiB.
+        // At 4 KiB every 16 KiB record costs four read() + four deframer/poll
+        // rounds; MAX_WIRE_SIZE (~18 KiB) fits one record in a single read.
+        const READ_SIZE: usize = MAX_WIRE_SIZE;
 
         // We allow a maximum of 64k of buffered data for handshake messages only. Enforce this
         // by varying the maximum allowed buffer size here based on whether a prefix of a
