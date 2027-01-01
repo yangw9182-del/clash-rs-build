@@ -92,15 +92,39 @@ impl Handler {
             s
         };
 
-        let mut buf = BytesMut::new();
-        buf.put_slice(self.password_hex.as_bytes());
+        let buf = Self::request_header(&self.password_hex, sess, udp);
+        s.write_all(&buf).await?;
+
+        Ok(s)
+    }
+
+    fn request_header(password_hex: &str, sess: &Session, udp: bool) -> BytesMut {
+        let mut buf = BytesMut::with_capacity(password_hex.len() + 56);
+        buf.put_slice(password_hex.as_bytes());
         buf.put_slice(b"\r\n");
         buf.put_u8(if udp { 0x03 } else { 0x01 });
         sess.destination.write_buf(&mut buf);
         buf.put_slice(b"\r\n");
-        s.write_all(&buf).await?;
+        buf
+    }
+}
 
-        Ok(s)
+#[cfg(test)]
+mod request_header_tests {
+    use super::*;
+
+    #[test]
+    fn request_header_layout_and_capacity() {
+        let password_hex = utils::encode_hex(&Sha224::digest(b"example"));
+        let sess = Session::default();
+        for (udp, cmd) in [(false, 0x01), (true, 0x03)] {
+            let buf = Handler::request_header(&password_hex, &sess, udp);
+            assert!(buf.capacity() >= password_hex.len() + 56);
+            assert_eq!(&buf[..password_hex.len()], password_hex.as_bytes());
+            assert_eq!(&buf[password_hex.len()..password_hex.len() + 2], b"\r\n");
+            assert_eq!(buf[password_hex.len() + 2], cmd);
+            assert!(buf.ends_with(b"\r\n"));
+        }
     }
 }
 
@@ -138,9 +162,8 @@ impl OutboundHandler for Handler {
             sess,
             resolver,
             dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+                .as_deref()
+                .unwrap_or(GLOBAL_DIRECT_CONNECTOR.as_ref()),
         )
         .await
     }
@@ -161,9 +184,8 @@ impl OutboundHandler for Handler {
             sess,
             resolver,
             dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+                .as_deref()
+                .unwrap_or(GLOBAL_DIRECT_CONNECTOR.as_ref()),
         )
         .await
     }
