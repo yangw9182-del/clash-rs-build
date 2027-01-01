@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     io::IoSliceMut,
     ops::DerefMut,
     sync::Arc,
@@ -6,7 +7,6 @@ use std::{
 };
 
 use blake2::{Blake2b, Digest};
-use bytes::{BufMut, Bytes, BytesMut};
 use futures::ready;
 use generic_array::typenum::U32;
 use quinn::{
@@ -15,39 +15,49 @@ use quinn::{
 };
 type Blake2b256 = Blake2b<U32>;
 
+thread_local! {
+    /// Reused per-thread encryption buffer for `Salamander::try_send`,
+    /// avoiding a heap allocation on every transmitted QUIC packet.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static TX_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
 struct SalamanderObfs {
-    key: Vec<u8>,
+    base_hasher: Blake2b256,
 }
 
 impl SalamanderObfs {
-    /// create a new obfs
-    ///
-    /// new() should init a blake2b256 hasher with key to reduce calculation,
-    /// but rust-analyzer can't recognize its type
+    /// Pre-hash the static key once so each packet only clones the mid-state
+    /// and absorbs its 8-byte salt.
     pub fn new(key: Vec<u8>) -> Self {
-        Self { key }
+        let mut base_hasher = Blake2b256::new();
+        base_hasher.update(&key);
+        Self { base_hasher }
     }
 
-    pub fn obfs(&self, sale: &[u8], data: &mut [u8]) {
-        let mut hasher = Blake2b256::new();
-        hasher.update(&self.key);
-        hasher.update(sale);
-        let res: [u8; 32] = hasher.finalize().into();
+    pub fn obfs(&self, salt: &[u8], data: &mut [u8]) {
+        let mut hasher = self.base_hasher.clone();
+        hasher.update(salt);
+        let key: [u8; 32] = hasher.finalize().into();
 
-        data.iter_mut().enumerate().for_each(|(i, v)| {
-            *v ^= res[i % 32];
-        });
+        let (chunks, remainder) = data.as_chunks_mut::<32>();
+        for chunk in chunks {
+            for (dst, &k) in chunk.iter_mut().zip(key.iter()) {
+                *dst ^= k;
+            }
+        }
+        for (dst, &k) in remainder.iter_mut().zip(key.iter()) {
+            *dst ^= k;
+        }
     }
 
-    fn encrypt(&self, data: &mut [u8]) -> Bytes {
+    fn encrypt_into(&self, data: &[u8], out: &mut Vec<u8>) {
         let salt: [u8; 8] = rand::random::<[u8; 8]>();
-
-        let mut res = BytesMut::with_capacity(8 + data.len());
-        res.put_slice(&salt);
-        self.obfs(&salt, data);
-        res.put_slice(data);
-
-        res.freeze()
+        out.clear();
+        out.reserve(8 + data.len());
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(data);
+        self.obfs(&salt, &mut out[8..]);
     }
 
     fn decrypt(&self, data: &mut [u8]) {
@@ -97,11 +107,27 @@ impl AsyncUdpSocket for Salamander {
     }
 
     fn try_send(&self, transmit: &Transmit) -> std::io::Result<()> {
+        let mut scratch = TX_SCRATCH.try_with(Cell::take).unwrap_or_default();
+        self.obfs.encrypt_into(transmit.contents, &mut scratch);
         let mut v = transmit.to_owned();
-        // TODO: encrypt in place
-        let x = self.obfs.encrypt(&mut v.contents.to_vec());
-        v.contents = &x;
-        self.inner.try_send(&v)
+        v.contents = &scratch;
+        let res = self.inner.try_send(&v);
+        // Release unexpectedly huge scratch buffers (e.g. GSO spikes).
+        if scratch.capacity() > 64 * 1024 {
+            scratch.clear();
+            scratch.shrink_to(64 * 1024);
+        }
+        let _ = TX_SCRATCH.try_with(|cell| {
+            // Keep whichever buffer holds larger capacity if a re-entrant
+            // call ran while ours was checked out.
+            let existing = cell.take();
+            cell.set(if existing.capacity() >= scratch.capacity() {
+                existing
+            } else {
+                scratch
+            });
+        });
+        res
     }
 
     fn poll_recv(
@@ -269,14 +295,32 @@ fn test_skip() {
 }
 
 #[test]
-fn test_obfs() {
-    let obfs = SalamanderObfs::new(b"obfs".to_vec());
-    let mut data = b"hhh".to_vec();
-    let x = obfs.encrypt(&mut data);
-    let mut x = x.to_vec();
+fn test_obfs() -> anyhow::Result<()> {
+    let key = b"obfs-secret-key";
+    let obfs = SalamanderObfs::new(key.to_vec());
+    let mut scratch = Vec::new();
 
-    let res = &mut IoSliceMut::new(&mut x);
-    obfs.decrypt(res);
+    for len in [1usize, 3, 7, 31, 32, 33, 64, 1472] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        obfs.encrypt_into(&data, &mut scratch);
+        assert_eq!(scratch.len(), 8 + len);
 
-    assert!(std::str::from_utf8(res[8..].as_ref()).unwrap() == "hhh");
+        // Verify byte-exact compatibility with reference Blake2b256 XOR.
+        let mut ref_hasher = Blake2b256::new();
+        ref_hasher.update(key);
+        ref_hasher.update(&scratch[..8]);
+        let ref_key: [u8; 32] = ref_hasher.finalize().into();
+        let expected_wire: Vec<u8> = data
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ ref_key[i % 32])
+            .collect();
+        assert_eq!(&scratch[8..], expected_wire.as_slice());
+
+        let mut buf = scratch.clone();
+        let res = &mut IoSliceMut::new(&mut buf);
+        obfs.decrypt(res);
+        assert_eq!(&res[8..], data.as_slice());
+    }
+    Ok(())
 }
