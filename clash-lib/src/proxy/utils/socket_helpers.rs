@@ -81,11 +81,47 @@ pub async fn new_tcp_stream(
     socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
 
+    #[cfg(target_os = "linux")]
+    apply_tcp_fastopen_connect(&socket, endpoint);
+
     timeout(
         Duration::from_secs(10),
         TcpSocket::from_std_stream(socket.into()).connect(endpoint),
     )
     .await?
+}
+
+/// Enable TCP Fast Open on an outbound client socket (Linux, TCP_FASTOPEN_CONNECT).
+///
+/// Allows the kernel to send the TCP handshake SYN together with the first
+/// payload bytes (e.g. a TLS ClientHello) when the route is already known,
+/// saving one RTT. This is purely advisory: the kernel falls back to a normal
+/// handshake transparently when TFO is not negotiated with the peer, and
+/// errors here are ignored.
+#[cfg(target_os = "linux")]
+fn apply_tcp_fastopen_connect(socket: &socket2::Socket, endpoint: SocketAddr) {
+    use std::os::fd::AsRawFd;
+
+    // Loopback/unspecified peers never benefit from TFO.
+    if endpoint.ip().is_loopback() || endpoint.ip().is_unspecified() {
+        return;
+    }
+
+    const TCP_FASTOPEN_CONNECT: libc::c_int = 30;
+    let fd = socket.as_raw_fd();
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_FASTOPEN_CONNECT,
+            (&1 as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        trace!(?endpoint, error = %err, "TCP_FASTOPEN_CONNECT not enabled");
+    }
 }
 
 /// Default connection attempt delay for Happy Eyeballs v2 (RFC 8305 Section
