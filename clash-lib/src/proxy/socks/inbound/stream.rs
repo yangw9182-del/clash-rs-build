@@ -22,7 +22,7 @@ use tokio::{
 use tokio_util::udp::UdpFramed;
 use tracing::{instrument, trace, warn};
 
-#[instrument(skip(sess, s, dispatcher, authenticator))]
+#[instrument(skip(sess, s, dispatcher, authenticator), level = "debug")]
 pub async fn handle_tcp(
     sess: &mut Session,
     mut s: TcpStream,

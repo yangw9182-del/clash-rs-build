@@ -88,7 +88,7 @@ impl Sink<UdpPacket> for OutboundDatagramVmess {
 impl Stream for OutboundDatagramVmess {
     type Item = UdpPacket;
 
-    #[instrument(skip(self, cx))]
+    #[instrument(skip(self, cx), level = "trace")]
     fn poll_next(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,

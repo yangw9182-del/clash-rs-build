@@ -84,7 +84,7 @@ where
         Ok(())
     }
 
-    #[instrument(skip(self, cx))]
+    #[instrument(skip(self, cx), level = "trace")]
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -163,7 +163,7 @@ where
 {
     type Item = UdpPacket;
 
-    #[instrument(skip(self, cx))]
+    #[instrument(skip(self, cx), level = "trace")]
     fn poll_next(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

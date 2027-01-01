@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle};
-use tracing::{Instrument, debug, error, info, info_span, instrument, trace, warn};
+use tracing::{Instrument, debug, debug_span, error, info, instrument, trace, warn};
 
 use crate::app::dns::ThreadSafeDNSResolver;
 
@@ -112,7 +112,7 @@ impl Dispatcher {
         result
     }
 
-    #[instrument(skip(self, sess, lhs))]
+    #[instrument(skip(self, sess, lhs), level = "debug")]
     pub async fn dispatch_stream(&self, sess: Session, lhs: Box<dyn ProxyStream>) {
         self.dispatch_stream_to(sess, lhs, None).await;
     }
@@ -152,7 +152,7 @@ impl Dispatcher {
         let connect_started = std::time::Instant::now();
         match handler
             .connect_stream(&sess, self.resolver.clone())
-            .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
+            .instrument(debug_span!("connect_stream", outbound_name = outbound_name,))
             .await
         {
             Ok(mut rhs) => {
@@ -171,7 +171,7 @@ impl Dispatcher {
                     Duration::from_secs(10),
                     Duration::from_secs(10),
                 )
-                .instrument(info_span!(
+                .instrument(debug_span!(
                     "copy_bidirectional",
                     outbound_name = outbound_name,
                 ))

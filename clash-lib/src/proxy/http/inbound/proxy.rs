@@ -166,7 +166,7 @@ impl hyper::service::Service<Request<hyper::body::Incoming>> for ProxyService {
     }
 }
 
-#[instrument(skip(stream, dispatcher, authenticator))]
+#[instrument(skip(stream, dispatcher, authenticator), level = "debug")]
 pub async fn handle(
     stream: TokioIo<AnyStream>,
     src: SocketAddr,

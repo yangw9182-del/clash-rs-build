@@ -39,7 +39,7 @@ pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     s.set_nodelay(true)
 }
 
-#[instrument(skip(so_mark))]
+#[instrument(skip(so_mark), level = "debug")]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
     iface: Option<&OutboundInterface>,
@@ -186,7 +186,7 @@ pub fn sort_addrs_happy_eyeballs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 /// [`HAPPY_EYEBALLS_DELAY`], subsequent candidates are dialed in parallel.
 /// Whichever TCP connection succeeds first is returned immediately,
 /// and the remaining in-flight attempts are aborted.
-#[instrument(skip(so_mark))]
+#[instrument(skip(so_mark), level = "debug")]
 pub async fn new_tcp_stream_happy_eyeballs(
     endpoints: &[SocketAddr],
     iface: Option<&OutboundInterface>,
@@ -283,7 +283,7 @@ pub async fn new_tcp_stream_happy_eyeballs(
         .unwrap_or_else(|| std::io::Error::other("all connection attempts failed")))
 }
 
-#[instrument(skip(so_mark))]
+#[instrument(skip(so_mark), level = "debug")]
 pub fn new_std_udp_socket(
     src: Option<SocketAddr>,
     iface: Option<&OutboundInterface>,
@@ -374,7 +374,7 @@ pub fn new_udp_socket_blocking(
     Ok(socket.into())
 }
 
-#[instrument(skip(so_mark))]
+#[instrument(skip(so_mark), level = "debug")]
 pub async fn new_udp_socket(
     src: Option<SocketAddr>,
     iface: Option<&OutboundInterface>,
