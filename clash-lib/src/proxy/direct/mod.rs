@@ -71,32 +71,40 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<BoxedInstrumentedStream> {
         sess.record_proxy_attempt(self);
         let port = sess.destination.port();
-        let addrs: Vec<std::net::SocketAddr> =
-            if let Some(ip) = sess.destination.ip() {
-                vec![std::net::SocketAddr::new(ip, port)]
-            } else {
-                let host = sess.destination.host();
-                let ips = resolver
-                    .resolve_all(host.as_str(), false)
-                    .map_err(map_io_error)
-                    .await?;
-                if ips.is_empty() {
-                    let ip = resolver
-                        .resolve(host.as_str(), false)
-                        .map_err(map_io_error)
-                        .await?
-                        .ok_or_else(|| std::io::Error::other("no dns result"))?;
-                    vec![std::net::SocketAddr::new(ip, port)]
-                } else {
-                    ips.into_iter()
-                        .map(|ip| std::net::SocketAddr::new(ip, port))
-                        .collect()
-                }
-            };
-
-        let s =
-            new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
+        let s = if let Some(ip) = sess.destination.ip() {
+            new_tcp_stream_happy_eyeballs(
+                &[std::net::SocketAddr::new(ip, port)],
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
+            .await?
+        } else {
+            let host = sess.destination.host();
+            let ips = resolver
+                .resolve_all(host.as_str(), false)
+                .map_err(map_io_error)
                 .await?;
+            if ips.is_empty() {
+                let ip = resolver
+                    .resolve(host.as_str(), false)
+                    .map_err(map_io_error)
+                    .await?
+                    .ok_or_else(|| std::io::Error::other("no dns result"))?;
+                new_tcp_stream_happy_eyeballs(
+                    &[std::net::SocketAddr::new(ip, port)],
+                    sess.iface.as_ref(),
+                    sess.so_mark,
+                )
+                .await?
+            } else {
+                let addrs: Vec<std::net::SocketAddr> = ips
+                    .into_iter()
+                    .map(|ip| std::net::SocketAddr::new(ip, port))
+                    .collect();
+                new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
+                    .await?
+            }
+        };
 
         let s = InstrumentedStreamWrapper::new(s);
         s.append_to_chain(self.name()).await;
@@ -328,5 +336,41 @@ mod tests {
             .expect("timed out")
             .expect("stream ended");
         assert_eq!(pkt.data, b"hello-v6");
+    }
+
+    #[tokio::test]
+    async fn test_connect_stream_ip_roundtrip_without_resolver() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"ping");
+            s.write_all(b"pong").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let handler = Handler::new("DIRECT");
+        let sess = Session {
+            network: Network::Tcp,
+            typ: Type::Socks5,
+            destination: SocksAddr::Ip(addr),
+            ..Default::default()
+        };
+        let mut s = handler
+            .connect_stream(&sess, make_resolver())
+            .await
+            .expect("connect_stream failed");
+        s.write_all(b"ping").await.unwrap();
+        s.flush().await.unwrap();
+        let mut resp = [0u8; 4];
+        s.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"pong");
+        server.await.unwrap();
     }
 }

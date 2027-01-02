@@ -81,29 +81,37 @@ impl RemoteConnector for DirectConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream> {
-        let addrs: Vec<SocketAddr> = if let Some(ip) =
-            crate::app::dns::parse_ip_literal(address)
-        {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            let ips = resolver
-                .resolve_all(address, false)
+        if let Some(ip) = crate::app::dns::parse_ip_literal(address) {
+            return new_tcp_stream_happy_eyeballs(
+                &[SocketAddr::new(ip, port)],
+                iface,
+                so_mark,
+            )
+            .await
+            .map(|x| Box::new(x) as _);
+        }
+        let ips = resolver
+            .resolve_all(address, false)
+            .await
+            .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?;
+        if ips.is_empty() {
+            let ip = resolver
+                .resolve(address, false)
                 .await
-                .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?;
-            if ips.is_empty() {
-                let ip = resolver
-                    .resolve(address, false)
-                    .await
-                    .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?
-                    .ok_or(new_io_error("no dns result"))?;
-                vec![SocketAddr::new(ip, port)]
-            } else {
-                ips.into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect()
-            }
-        };
-
+                .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?
+                .ok_or(new_io_error("no dns result"))?;
+            return new_tcp_stream_happy_eyeballs(
+                &[SocketAddr::new(ip, port)],
+                iface,
+                so_mark,
+            )
+            .await
+            .map(|x| Box::new(x) as _);
+        }
+        let addrs: Vec<SocketAddr> = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
         new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
             .await
             .map(|x| Box::new(x) as _)
