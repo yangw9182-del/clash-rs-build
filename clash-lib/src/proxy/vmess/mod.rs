@@ -128,9 +128,8 @@ impl OutboundHandler for Handler {
             sess,
             resolver,
             dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+                .as_deref()
+                .unwrap_or(GLOBAL_DIRECT_CONNECTOR.as_ref()),
         )
         .await
     }
@@ -151,9 +150,8 @@ impl OutboundHandler for Handler {
             sess,
             resolver,
             dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+                .as_deref()
+                .unwrap_or(GLOBAL_DIRECT_CONNECTOR.as_ref()),
         )
         .await
     }
