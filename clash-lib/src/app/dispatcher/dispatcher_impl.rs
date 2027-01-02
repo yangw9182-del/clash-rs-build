@@ -253,7 +253,7 @@ impl Dispatcher {
 
     /// Dispatch a UDP packet to outbound handler
     /// returns the close sender
-    #[instrument]
+    #[instrument(skip(self, sess, udp_inbound), level = "debug")]
     #[must_use]
     pub async fn dispatch_datagram(
         &self,
