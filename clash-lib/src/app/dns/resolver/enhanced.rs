@@ -88,7 +88,7 @@ pub struct EnhancedResolver {
     fake_ip_filter: Option<Arc<fakeip::FilterSet>>,
 
     reverse_lookup_cache:
-        Option<Arc<RwLock<lru_time_cache::LruCache<net::IpAddr, String>>>>,
+        Option<Arc<std::sync::RwLock<lru_time_cache::LruCache<net::IpAddr, String>>>>,
 }
 
 impl EnhancedResolver {
@@ -366,7 +366,7 @@ impl EnhancedResolver {
             proxy_resolver,
             proxy_server_domains: proxy_server_domains_trie,
 
-            reverse_lookup_cache: Some(Arc::new(RwLock::new(
+            reverse_lookup_cache: Some(Arc::new(std::sync::RwLock::new(
                 lru_time_cache::LruCache::with_expiry_duration_and_capacity(
                     Duration::from_secs(3), /* should be shorter than TTL so
                                              * client won't be connecting to a
@@ -661,7 +661,9 @@ impl EnhancedResolver {
     async fn save_reverse_lookup(&self, ip: net::IpAddr, domain: String) {
         if let Some(lru) = &self.reverse_lookup_cache {
             trace!("reverse lookup cache insert: {} -> {}", ip, domain);
-            lru.write().await.insert(ip, domain);
+            if let Ok(mut guard) = lru.write() {
+                guard.insert(ip, domain);
+            }
         }
     }
 }
@@ -780,7 +782,8 @@ impl ClashResolver for EnhancedResolver {
     #[instrument(skip_all, level = "trace")]
     async fn cached_for(&self, ip: net::IpAddr) -> Option<String> {
         if let Some(lru) = &self.reverse_lookup_cache
-            && let Some(cached) = lru.read().await.peek(&ip)
+            && let Ok(guard) = lru.read()
+            && let Some(cached) = guard.peek(&ip)
         {
             trace!("reverse lookup cache hit: {cached} -> {ip}");
             return Some(cached.clone());
@@ -825,8 +828,9 @@ impl ClashResolver for EnhancedResolver {
     /// - reverse_lookup_cache: cleared immediately (Arc<RwLock<LruCache>>)
     /// - lru_cache: ResponseCache replaced with a clean instance.
     async fn clear_cache(&self) {
-        if let Some(lru) = &self.reverse_lookup_cache {
-            let mut guard = lru.write().await;
+        if let Some(lru) = &self.reverse_lookup_cache
+            && let Ok(mut guard) = lru.write()
+        {
             guard.clear();
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
