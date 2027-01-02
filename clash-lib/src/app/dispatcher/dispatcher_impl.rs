@@ -342,7 +342,6 @@ impl Dispatcher {
                     warn!("failed to resolve destination {}", sess);
                     continue;
                 }
-                let dest = packet.dst_addr.clone();
 
                 // Canonicalize IPv4-mapped IPv6 source addresses (e.g. a
                 // client connecting via IPv4 on a dual-stack inbound socket
@@ -357,7 +356,7 @@ impl Dispatcher {
                     .clone()
                     .must_into_socket_addr()
                     .to_canonical();
-                sess.destination = dest.clone();
+                sess.destination = packet.dst_addr.clone();
                 sess.inbound_user = packet.inbound_user.clone();
 
                 let mode = *mode.read().await;
@@ -424,9 +423,7 @@ impl Dispatcher {
 
                         let (remote_w, remote_r) = outbound_datagram.split();
                         let (remote_sender, remote_forwarder) =
-                            tokio::sync::mpsc::channel::<(UdpPacket, SocksAddr)>(
-                                256,
-                            );
+                            tokio::sync::mpsc::channel::<UdpPacket>(256);
 
                         let rw_handle = tokio::spawn(relay_udp_session(
                             remote_w,
@@ -440,14 +437,14 @@ impl Dispatcher {
                             .insert(key, handlers, rw_handle, remote_sender.clone())
                             .await;
 
-                        match remote_sender.send((packet, dest)).await {
+                        match remote_sender.send(packet).await {
                             Ok(_) => {}
                             Err(err) => {
                                 error!("failed to send packet to remote: {}", err);
                             }
                         };
                     }
-                    Some(sender) => match sender.send((packet, dest)).await {
+                    Some(sender) => match sender.send(packet).await {
                         Ok(_) => {
                             debug!("reusing {} sent to remote", sess);
                         }
@@ -533,45 +530,25 @@ async fn select_outbound<'a>(
 // or look for cached IP
 // if the destination is a domain name, don't resolve
 
-/// Per-session relay task: owns orig_map and all dst_addr substitution logic.
-/// The local -> remote arm rewrites dst_addr to the logical destination (from
-/// reverse_lookup) and saves the original for src_addr restoration. Returns
-/// when the outbound stream ends, the session's forwarder is closed, or the
-/// outbound sink can never send again.
+/// Per-session UDP relay task. Outbound packets already carry the resolved
+/// destination; replies are rewritten to the client's source address.
+/// Returns when the outbound stream ends, the session's forwarder is closed, or
+/// the outbound sink can never send again.
 async fn relay_udp_session<W, R>(
     mut remote_w: W,
     mut remote_r: R,
-    mut remote_forwarder: tokio::sync::mpsc::Receiver<(UdpPacket, SocksAddr)>,
+    mut remote_forwarder: tokio::sync::mpsc::Receiver<UdpPacket>,
     remote_receiver_w: tokio::sync::mpsc::Sender<UdpPacket>,
     sess: Session,
 ) where
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
 {
-    // Bound the reverse-mapping table to prevent unbounded memory growth on
-    // long-lived sessions with many dests.
-    const ORIG_MAP_MAX: usize = 256;
-    let mut orig_map: HashMap<SocksAddr, SocksAddr> = HashMap::new();
-    // Best-effort fallback for proxy outbounds that do not echo dst_addr as
-    // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
-    let mut last_orig_addr: Option<SocksAddr> = None;
     loop {
         tokio::select! {
             // local -> remote
             pkt = remote_forwarder.recv() => {
-                let Some((mut packet, dest)) = pkt else { break };
-                let orig = packet.dst_addr.clone();
-                packet.dst_addr = dest;
-                if orig != packet.dst_addr {
-                    if orig_map.len() >= ORIG_MAP_MAX
-                        && let Some(k) =
-                            orig_map.keys().next().cloned()
-                    {
-                        orig_map.remove(&k);
-                    }
-                    orig_map.insert(packet.dst_addr.clone(), orig.clone());
-                }
-                last_orig_addr = Some(orig);
+                let Some(packet) = pkt else { break };
                 match remote_w.send(packet).await {
                     Ok(_) => {}
                     // The outbound can never send
@@ -597,17 +574,6 @@ async fn relay_udp_session<W, R>(
             // remote -> local
             pkt = remote_r.next() => {
                 let Some(mut packet) = pkt else { break };
-                if let Some(orig) =
-                    orig_map.get(&packet.src_addr).cloned()
-                {
-                    packet.src_addr = orig;
-                } else if !orig_map.is_empty() {
-                    // Proxy didn't echo dst_addr as src —
-                    // best-effort for single-dest flows.
-                    if let Some(ref fallback) = last_orig_addr {
-                        packet.src_addr = fallback.clone();
-                    }
-                }
                 packet.dst_addr = sess.source.into();
                 debug!(
                     "UDP NAT for packet: {:?}, session: {}",
@@ -685,7 +651,7 @@ async fn reverse_lookup(
     Some(())
 }
 
-type OutboundPacketSender = tokio::sync::mpsc::Sender<(UdpPacket, SocksAddr)>;
+type OutboundPacketSender = tokio::sync::mpsc::Sender<UdpPacket>;
 
 struct TimeoutUdpSessionManager {
     map: Arc<RwLock<OutboundHandleMap>>,
@@ -889,7 +855,7 @@ mod tests {
     #[tokio::test]
     async fn closed_udp_session_is_evicted_for_reconnect() {
         let mut map = OutboundHandleMap::new();
-        let (tx, rx) = tokio::sync::mpsc::channel::<(UdpPacket, SocksAddr)>(4);
+        let (tx, rx) = tokio::sync::mpsc::channel::<UdpPacket>(4);
         let handle = tokio::spawn(async {});
         let handler = outbound("proxy");
         let route = || UdpSessionHandlers::new(&handler, None);
@@ -909,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn live_udp_session_tracks_the_active_group_member() {
         let mut map = OutboundHandleMap::new();
-        let (tx, _rx) = tokio::sync::mpsc::channel::<(UdpPacket, SocksAddr)>(4);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<UdpPacket>(4);
         let handle = tokio::spawn(async {});
         let group = outbound("group");
         let member = outbound("proxy");
@@ -977,19 +943,16 @@ mod tests {
         }
     }
 
-    fn packet() -> (UdpPacket, SocksAddr) {
+    fn packet() -> UdpPacket {
         let dst: SocksAddr = "1.1.1.1:53".parse().unwrap();
-        (
-            UdpPacket::new(b"q".to_vec(), src().into(), dst.clone()),
-            dst,
-        )
+        UdpPacket::new(b"q".to_vec(), src().into(), dst)
     }
 
     fn spawn_relay(
         closed_marker: bool,
     ) -> (
         tokio::task::JoinHandle<()>,
-        tokio::sync::mpsc::Sender<(UdpPacket, SocksAddr)>,
+        tokio::sync::mpsc::Sender<UdpPacket>,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
