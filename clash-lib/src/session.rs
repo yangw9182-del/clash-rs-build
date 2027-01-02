@@ -585,13 +585,17 @@ impl Session {
         &self,
         proxy: &dyn crate::proxy::OutboundHandler,
     ) {
-        let attempt = (ProxyName::from(proxy.name()), proxy.proto());
+        let name = proxy.name();
+        let proto = proxy.proto();
         let mut attempted = self
             .attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !attempted.contains(&attempt) {
-            attempted.push(attempt);
+        if !attempted
+            .iter()
+            .any(|(attempt, attempt_proto)| attempt.name == name && *attempt_proto == proto)
+        {
+            attempted.push((ProxyName::from(name), proto));
         }
     }
 
@@ -763,5 +767,32 @@ mod tests {
 
         let mut src = BytesMut::from(&[0u8, 0, 0, 0x03, 3, b'a', b'b', b'c'][..]);
         assert!(Socks5UDPCodec.decode(&mut src).is_err());
+    }
+
+    #[test]
+    fn record_proxy_attempt_deduplicates_repeated_proxy() {
+        use crate::proxy::{
+            OutboundType,
+            mocks::MockDummyOutboundHandler as MockHandler,
+        };
+
+        let mut handler = MockHandler::new();
+        handler
+            .expect_name()
+            .return_const("attempt-test-proxy".to_owned());
+        handler.expect_proto().return_const(OutboundType::Trojan);
+
+        let sess = Session::default();
+        sess.record_proxy_attempt(&handler);
+        let first_ptr = {
+            let attempted = sess.attempted_proxies.lock().unwrap();
+            assert_eq!(attempted.len(), 1);
+            attempted[0].0.name.as_ptr()
+        };
+
+        sess.record_proxy_attempt(&handler);
+        let attempted = sess.attempted_proxies.lock().unwrap();
+        assert_eq!(attempted.len(), 1);
+        assert_eq!(attempted[0].0.name.as_ptr(), first_ptr);
     }
 }
