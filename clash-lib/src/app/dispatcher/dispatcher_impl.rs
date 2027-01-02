@@ -123,16 +123,13 @@ impl Dispatcher {
         mut lhs: Box<dyn ProxyStream>,
         proxy: Option<&str>,
     ) {
-        let dest: SocksAddr =
-            match reverse_lookup(&self.resolver, &sess.destination).await {
-                Some(dest) => dest,
-                None => {
-                    warn!("failed to resolve destination {}", sess);
-                    return;
-                }
-            };
-
-        sess.destination = dest.clone();
+        if reverse_lookup(&self.resolver, &mut sess.destination)
+            .await
+            .is_none()
+        {
+            warn!("failed to resolve destination {}", sess);
+            return;
+        }
 
         let mode = *self.mode.read().await;
         let Some((outbound_name, handler, rule)) = select_outbound(
@@ -327,13 +324,11 @@ impl Dispatcher {
                     sess.resolved_ip = Some(addr.ip());
                 }
 
-                let dest = match reverse_lookup(&resolver, &packet.dst_addr).await {
-                    Some(dest) => dest,
-                    None => {
-                        warn!("failed to resolve destination {}", sess);
-                        continue;
-                    }
-                };
+                if reverse_lookup(&resolver, &mut packet.dst_addr).await.is_none() {
+                    warn!("failed to resolve destination {}", sess);
+                    continue;
+                }
+                let dest = packet.dst_addr.clone();
 
                 // Canonicalize IPv4-mapped IPv6 source addresses (e.g. a
                 // client connecting via IPv4 on a dual-stack inbound socket
@@ -626,10 +621,11 @@ async fn relay_udp_session<W, R>(
 
 async fn reverse_lookup(
     resolver: &Arc<dyn ClashResolver>,
-    dst: &SocksAddr,
-) -> Option<SocksAddr> {
-    let dst = match dst {
+    dst: &mut SocksAddr,
+) -> Option<()> {
+    match dst {
         crate::session::SocksAddr::Ip(socket_addr) => {
+            let socket_addr = *socket_addr;
             if resolver.fake_ip_enabled() {
                 let ip = socket_addr.ip();
                 if resolver.is_fake_ip(ip).await {
@@ -637,7 +633,7 @@ async fn reverse_lookup(
                     let host = resolver.reverse_lookup(ip).await;
                     match host {
                         Some(host) => match (host, socket_addr.port()).try_into() {
-                            Ok(d) => d,
+                            Ok(d) => *dst = d,
                             Err(e) => {
                                 error!("invalid domain from reverse lookup: {e}");
                                 return None;
@@ -648,36 +644,31 @@ async fn reverse_lookup(
                             return None;
                         }
                     }
-                } else {
-                    (*socket_addr).into()
                 }
             } else {
                 trace!("looking up resolve cache ip: {}", socket_addr.ip());
-                match resolver.cached_for(socket_addr.ip()).await {
-                    Some(resolved) => {
-                        match (resolved, socket_addr.port()).try_into() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                error!("invalid domain from resolver cache: {e}");
-                                return None;
-                            }
+                if let Some(resolved) = resolver.cached_for(socket_addr.ip()).await {
+                    match (resolved, socket_addr.port()).try_into() {
+                        Ok(d) => *dst = d,
+                        Err(e) => {
+                            error!("invalid domain from resolver cache: {e}");
+                            return None;
                         }
                     }
-                    _ => (*socket_addr).into(),
                 }
             }
         }
         crate::session::SocksAddr::Domain(host, port) => {
-            match (host.to_owned(), *port).try_into() {
-                Ok(d) => d,
-                Err(e) => {
-                    error!("invalid domain in SocksAddr: {e}");
-                    return None;
-                }
+            let port = *port;
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                *dst = SocksAddr::from((ip, port));
+            } else if host.len() > 0xff {
+                error!("invalid domain in SocksAddr: domain too long");
+                return None;
             }
         }
-    };
-    Some(dst)
+    }
+    Some(())
 }
 
 type OutboundPacketSender = tokio::sync::mpsc::Sender<(UdpPacket, SocksAddr)>;
