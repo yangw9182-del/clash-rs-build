@@ -312,8 +312,22 @@ impl Dispatcher {
 
         let reply_session = sess.clone();
         let forward = async move {
+            let base_iface = sess.iface.clone();
+            let base_resolved_ip = sess.resolved_ip;
+            let base_country = sess.country.clone();
+            let base_asn = sess.asn.clone();
+            let base_quality_run = sess.quality_run;
+            let base_quality_started = sess.quality_started;
+            let base_quality_connect_ms = sess.quality_connect_ms;
+            let mut sess = sess;
             while let Some(mut packet) = local_r.next().await {
-                let mut sess = sess.clone();
+                sess.iface = base_iface.clone();
+                sess.resolved_ip = base_resolved_ip;
+                sess.country = base_country.clone();
+                sess.asn = base_asn.clone();
+                sess.quality_run = base_quality_run;
+                sess.quality_started = base_quality_started;
+                sess.quality_connect_ms = base_quality_connect_ms;
 
                 // Canonicalize IPv4-mapped IPv6 addresses (e.g. SS2022 on a
                 // dual-stack socket produces ::ffff:x.x.x.x); without this
@@ -419,7 +433,7 @@ impl Dispatcher {
                             remote_r,
                             remote_forwarder,
                             remote_receiver_w,
-                            sess,
+                            sess.clone(),
                         ));
 
                         outbound_handle_guard
